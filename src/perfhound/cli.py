@@ -1,0 +1,123 @@
+"""Command line entry point: `perfhound <command>`."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+
+from perfhound import db
+
+
+def _floats(text: str) -> tuple[float, ...]:
+    return tuple(float(x) for x in text.split(","))
+
+
+def cmd_migrate(_: argparse.Namespace) -> None:
+    with db.connect() as conn:
+        applied = db.migrate(conn)
+    print(f"applied: {', '.join(applied)}" if applied else "schema up to date")
+
+
+def cmd_info(_: argparse.Namespace) -> None:
+    from perfhound.fingerprint import machine_info, volatile_env
+
+    machine = machine_info()
+    print(json.dumps({"machine": machine, "fingerprint": db.stable_hash(machine), "env": volatile_env()}, indent=2))
+
+
+def _add_bench_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--url", default="http://127.0.0.1:8080", help="server base URL")
+    p.add_argument("--experiment", required=True, help="experiment name (runs are grouped by it)")
+    p.add_argument("--model", help="model name to request (default: first from /v1/models)")
+    p.add_argument("--subject", help="what is being measured (default: derived from the server)")
+    p.add_argument("--mode", choices=("closed", "open"), default="closed")
+    p.add_argument("--load", type=_floats, default=(1,),
+                   help="comma-separated concurrency levels (closed) or arrival rates per second (open)")
+    p.add_argument("--repeats", type=int, default=1)
+    p.add_argument("--requests", type=int, default=32, help="measured requests per run")
+    p.add_argument("--warmup", type=int, default=4)
+    p.add_argument("--input-words", type=int, default=200)
+    p.add_argument("--output-tokens", type=int, default=128)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--slo-ttft-ms", type=float)
+    p.add_argument("--slo-tpot-ms", type=float)
+    p.add_argument("--cooldown-s", type=float, default=0.0)
+
+
+def _plan(args: argparse.Namespace, kind: str):
+    from perfhound.bench import Plan
+
+    return Plan(
+        base_url=args.url.rstrip("/"),
+        experiment=args.experiment,
+        kind=kind,
+        model=args.model,
+        subject=args.subject,
+        mode=args.mode,
+        load_points=args.load,
+        repeats=args.repeats,
+        requests=args.requests,
+        warmup=args.warmup,
+        input_words=args.input_words,
+        output_tokens=args.output_tokens,
+        seed=args.seed,
+        slo_ttft_ms=args.slo_ttft_ms,
+        slo_tpot_ms=args.slo_tpot_ms,
+        cooldown_s=args.cooldown_s,
+    )
+
+
+def cmd_bench(args: argparse.Namespace) -> None:
+    from perfhound.bench import execute
+
+    asyncio.run(execute(_plan(args, kind="sweep")))
+
+
+def cmd_noise(args: argparse.Namespace) -> None:
+    from perfhound.bench import execute
+    from perfhound.noise import analyze, format_report
+
+    if not args.analyze_only:
+        asyncio.run(execute(_plan(args, kind="noise")))
+    with db.connect() as conn:
+        print(format_report(*analyze(conn, args.experiment)))
+
+
+def cmd_mock(args: argparse.Namespace) -> None:
+    from perfhound.mockserver import serve
+
+    print(f"mock server on :{args.port}  ttft={args.ttft_ms}ms itl={args.itl_ms}ms slots={args.slots or 'unlimited'}")
+    serve(args.port, args.ttft_ms, args.itl_ms, args.slots)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="perfhound")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("migrate", help="create or upgrade the database schema").set_defaults(func=cmd_migrate)
+    sub.add_parser("info", help="print this machine's fingerprint and current state").set_defaults(func=cmd_info)
+
+    bench = sub.add_parser("bench", help="run a load sweep and store the results")
+    _add_bench_args(bench)
+    bench.set_defaults(func=cmd_bench)
+
+    noise = sub.add_parser("noise", help="A/A study: repeat one config, then report noise and MDE")
+    _add_bench_args(noise)
+    noise.add_argument("--analyze-only", action="store_true", help="skip running, just analyze stored runs")
+    noise.set_defaults(func=cmd_noise)
+
+    mock = sub.add_parser("mock-server", help="fake streaming server with known latencies")
+    mock.add_argument("--port", type=int, default=8099)
+    mock.add_argument("--ttft-ms", type=float, default=50.0)
+    mock.add_argument("--itl-ms", type=float, default=10.0)
+    mock.add_argument("--slots", type=int, default=0, help="max concurrent requests (0 = unlimited)")
+    mock.set_defaults(func=cmd_mock)
+
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
