@@ -137,6 +137,14 @@ def cmd_ab(args: argparse.Namespace) -> None:
         print(format_comparison(f"A {args.url}", f"B {args.b_url}", compare_runs(arms["A"], arms["B"])))
 
 
+def cmd_pull(args: argparse.Namespace) -> None:
+    from perfhound.store import pull
+
+    with db.connect() as conn:
+        imported, skipped = pull(args.directory, conn)
+    print(f"imported {imported} runs, skipped {skipped} already imported")
+
+
 def cmd_mock(args: argparse.Namespace) -> None:
     from perfhound.mockserver import serve
 
@@ -176,6 +184,10 @@ def main(argv: list[str] | None = None) -> None:
     ab.add_argument("--metric", default="output_tok_s",
                     help="with --until-clear: the one number that decides when to stop")
     ab.set_defaults(func=cmd_ab)
+
+    pull_p = sub.add_parser("pull", help="import run files (e.g. downloaded from Modal) into the database")
+    pull_p.add_argument("directory", help="folder of run .json files (searched recursively)")
+    pull_p.set_defaults(func=cmd_pull)
 
     mock = sub.add_parser("mock-server", help="fake streaming server with known latencies")
     mock.add_argument("--port", type=int, default=8099)

@@ -9,6 +9,7 @@ load points instead of always landing on whichever one runs last.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import random
 import secrets
@@ -25,6 +26,7 @@ from perfhound.harness.client import make_session
 from perfhound.harness.load import run_closed, run_open
 from perfhound.harness.metrics import summarize
 from perfhound.harness.prompts import make_prompts
+from perfhound.store import PostgresStore
 
 
 @dataclass
@@ -49,6 +51,7 @@ class Plan:
     allow_battery: bool = False  # skip the on-battery check
     allow_low_power: bool = False  # skip the Low Power Mode check
     max_load: float | None = None  # busy threshold; default = number of performance cores
+    max_gpu_util: float = 10.0  # on a GPU machine: busy if utilization stays above this %
     soak: bool = False  # warm up with throwaway runs until steady before measuring
     soak_min_s: float = 600.0  # always warm up at least this long (see _soak)
     soak_max_s: float = 1500.0  # give up waiting after this long (and say so)
@@ -64,9 +67,17 @@ def ensure_quiet(plan: Plan, machine: dict, env: dict | None = None) -> None:
 
     Three checks, each with its own override flag:
 
-    busy         1-minute load average above the number of performance cores (4 on
-                 the M5). Other programs compete for the CPU and come and go, adding
-                 noise and drift. (Study 1 ran at load 9 to 47 because of Docker.)
+    busy         On a GPU machine: the GPU is already doing work (utilization above
+                 max_gpu_util% in all of 3 readings, half a second apart). The server
+                 under test is already running but idle, so it reads about 0%; in A/B
+                 there are two of them, so "no other GPU programs" would be wrong.
+                 The CPU load average is not checked there: on a cloud host (Modal) it
+                 counts other customers' work, which we can neither see nor stop. It is
+                 still recorded on every run.
+                 Elsewhere (the Mac): 1-minute load average above the number of
+                 performance cores (4 on the M5). Other programs compete for the CPU and
+                 come and go, adding noise and drift. (Study 1 ran at load 9 to 47
+                 because of Docker.)
     battery      On battery, macOS may slow the chip to save power.
     low power    Low Power Mode deliberately slows the chip. (Study 2 ran on battery
                  with Low Power Mode on: 20% slower and noisier.)
@@ -80,7 +91,14 @@ def ensure_quiet(plan: Plan, machine: dict, env: dict | None = None) -> None:
     """
     env = volatile_env() if env is None else env
     problems = []
-    if not plan.allow_busy:
+    if not plan.allow_busy and machine.get("gpus"):
+        readings = _gpu_utilization()
+        if readings and min(readings) > plan.max_gpu_util:
+            problems.append(
+                f"GPU is busy: utilization {readings}% is above {plan.max_gpu_util:g}% "
+                f"(--allow-busy to ignore).\n  Programs on the GPU:\n{_gpu_processes()}"
+            )
+    elif not plan.allow_busy:
         limit = plan.max_load or machine.get("perf_cores") or machine.get("logical_cpus") or 4
         load = os.getloadavg()[0]
         if load > limit:
@@ -98,6 +116,34 @@ def ensure_quiet(plan: Plan, machine: dict, env: dict | None = None) -> None:
         raise BusyMachineError(
             "the machine isn't in a fair state to measure:\n- " + "\n- ".join(problems)
         )
+
+
+def _gpu_utilization(samples: int = 3, gap_s: float = 0.5) -> list[float] | None:
+    """GPU utilization % (first GPU), a few readings apart, so one brief spike doesn't refuse."""
+    readings = []
+    for i in range(samples):
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5,
+            ).stdout
+            readings.append(float(out.splitlines()[0]))
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            return None
+        if i < samples - 1:
+            time.sleep(gap_s)
+    return readings
+
+
+def _gpu_processes() -> str:
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        return "\n".join("  " + line for line in out.splitlines()) or "  (none visible)"
+    except (OSError, subprocess.SubprocessError):
+        return "  (could not list GPU programs)"
 
 
 def _top_processes(n: int = 5) -> str:
@@ -160,7 +206,7 @@ async def _target(session: aiohttp.ClientSession, url: str, plan: Plan, subject:
 
 async def _run_once(
     session: aiohttp.ClientSession,
-    conn,
+    store,
     plan: Plan,
     target: _Target,
     point: float,
@@ -210,8 +256,7 @@ async def _run_once(
     if metrics.get("output_len_ok_frac", 1.0) < 1.0:
         log(f"WARNING: only {metrics['output_len_ok_frac']:.0%} of requests produced "
             f"{plan.output_tokens} tokens; the server may be ignoring ignore_eos")
-    run_id = db.save_inference_run(
-        conn,
+    run_id = store.save_run(
         db.RunRecord(
             experiment_id=experiment_id,
             machine_id=machine_id,
@@ -239,7 +284,7 @@ async def _run_once(
     return run_id, metrics
 
 
-async def _soak(session, conn, plan: Plan, target: _Target, machine_id: int, log=print) -> dict:
+async def _soak(session, store, plan: Plan, target: _Target, machine_id: int, log=print) -> dict:
     """Throwaway runs until the machine stops changing (see steady.py).
 
     Runs at the plan's heaviest load point, since that heats the machine most.
@@ -258,13 +303,13 @@ async def _soak(session, conn, plan: Plan, target: _Target, machine_id: int, log
 
     if not plan.soak:
         return {"soak": False}
-    ids = (machine_id, db.get_or_create_experiment(conn, f"{plan.experiment}:soak", "soak"))
+    ids = (machine_id, store.experiment(f"{plan.experiment}:soak", "soak"))
     point = max(plan.load_points)
     values: list[float] = []
     start = time.monotonic()
     steady = False
     while time.monotonic() - start < plan.soak_max_s:
-        _, metrics = await _run_once(session, conn, plan, target, point, len(values), ids,
+        _, metrics = await _run_once(session, store, plan, target, point, len(values), ids,
                                      extra_env={"soak": True}, log=log, tag=f"soak {len(values) + 1}")
         values.append(metrics.get("output_tok_s", float("nan")))
         if time.monotonic() - start >= plan.soak_min_s and is_steady(values, tolerance_pct=plan.soak_tolerance_pct):
@@ -283,21 +328,30 @@ async def _soak(session, conn, plan: Plan, target: _Target, machine_id: int, log
             "soak_s": round(elapsed, 1), "soak_last_change_pct": change}
 
 
-async def execute(plan: Plan, log=print) -> list[int]:
+@contextlib.contextmanager
+def _default_store(store):
+    """The store to save into: the one given, or else Postgres (opened and closed here)."""
+    if store is not None:
+        yield store
+        return
+    with db.connect() as conn:
+        yield PostgresStore(conn)
+
+
+async def execute(plan: Plan, log=print, store=None) -> list[int]:
     ensure_quiet(plan, machine_info())
     run_ids: list[int] = []
     async with make_session() as session:
         target = await _target(session, plan.base_url, plan, plan.subject)
-        with db.connect() as conn:
-            ids = (db.upsert_machine(conn, machine_info()),
-                   db.get_or_create_experiment(conn, plan.experiment, plan.kind))
-            soak_env = await _soak(session, conn, plan, target, ids[0], log)
+        with _default_store(store) as store:
+            ids = (store.machine(machine_info()), store.experiment(plan.experiment, plan.kind))
+            soak_env = await _soak(session, store, plan, target, ids[0], log)
             order_rng = random.Random(plan.seed)
             for repeat in range(plan.repeats):
                 points = list(plan.load_points)
                 order_rng.shuffle(points)
                 for point in points:
-                    run_id, _ = await _run_once(session, conn, plan, target, point, repeat, ids,
+                    run_id, _ = await _run_once(session, store, plan, target, point, repeat, ids,
                                                 extra_env=soak_env, log=log)
                     run_ids.append(run_id)
     return run_ids
@@ -310,6 +364,7 @@ async def execute_ab(
     b_subject: str | None = None,
     log=print,
     after_round=None,
+    store=None,
 ) -> dict[float, dict[str, list[dict]]]:
     """Measure two servers, A (plan.base_url) and B (b_url), taking turns.
 
@@ -334,11 +389,10 @@ async def execute_ab(
             # Same server software on both sides (e.g. two mocks): label them apart.
             for arm, t in targets.items():
                 t.subject = f"{t.subject} [{arm}]"
-        with db.connect() as conn:
-            ids = (db.upsert_machine(conn, machine_info()),
-                   db.get_or_create_experiment(conn, plan.experiment, "ab"))
+        with _default_store(store) as store:
+            ids = (store.machine(machine_info()), store.experiment(plan.experiment, "ab"))
             # Soak against A only: the heat belongs to the machine, not to one server.
-            soak_env = await _soak(session, conn, plan, targets["A"], ids[0], log)
+            soak_env = await _soak(session, store, plan, targets["A"], ids[0], log)
             coin = random.Random(plan.seed)
             for repeat in range(plan.repeats):
                 points = list(plan.load_points)
@@ -347,7 +401,7 @@ async def execute_ab(
                     order = ["A", "B"] if coin.random() < 0.5 else ["B", "A"]
                     for position, arm in enumerate(order):
                         _, metrics = await _run_once(
-                            session, conn, plan, targets[arm], point, repeat, ids,
+                            session, store, plan, targets[arm], point, repeat, ids,
                             extra_env=soak_env | {"ab_arm": arm, "ab_went_first": position == 0}, log=log,
                         )
                         out[point][arm].append(metrics)

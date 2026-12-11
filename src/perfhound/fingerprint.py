@@ -36,13 +36,15 @@ def _int(value: str | None) -> int | None:
 
 
 def _nvidia_static() -> list[dict] | None:
-    out = _run(["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"])
+    # uuid identifies the physical card. On Modal each run may land on a different GPU,
+    # so two A10s are two different machines, and noise between them can be measured.
+    out = _run(["nvidia-smi", "--query-gpu=name,uuid,driver_version,memory.total", "--format=csv,noheader"])
     if not out:
         return None
     gpus = []
     for line in out.splitlines():
-        name, driver, mem = (part.strip() for part in line.split(","))
-        gpus.append({"name": name, "driver": driver, "memory_total": mem})
+        name, gpu_uuid, driver, mem = (part.strip() for part in line.split(","))
+        gpus.append({"name": name, "uuid": gpu_uuid, "driver": driver, "memory_total": mem})
     return gpus
 
 
@@ -81,6 +83,10 @@ def machine_info() -> dict:
 
 
 def _harness_version() -> dict:
+    # On Modal there is no git checkout, so the launcher passes the version in.
+    if os.environ.get("PERFHOUND_GIT_SHA"):
+        return {"git_sha": os.environ["PERFHOUND_GIT_SHA"],
+                "dirty": os.environ.get("PERFHOUND_GIT_DIRTY") == "1"}
     repo = Path(__file__).resolve().parents[2]
     sha = _run(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"])
     dirty = _run(["git", "-C", str(repo), "status", "--porcelain"])
