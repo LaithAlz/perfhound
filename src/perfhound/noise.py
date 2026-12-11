@@ -92,7 +92,11 @@ class SourceOfNoise:
     ratio: float
 
 
-REPORT_METRICS = ("ttft_p50_ms", "ttft_p99_ms", "tpot_p50_ms", "itl_p99_ms", "output_tok_s", "req_s")
+# Tail metrics need enough samples behind them. TTFT has one value per request, so with
+# 32 requests per run its p99 is just the slowest request: we report p90 (about the 3rd
+# slowest) until runs are long enough, which on the GPU they will be. ITL keeps p99
+# because it has one value per token gap: about 4,000 per run.
+REPORT_METRICS = ("ttft_p50_ms", "ttft_p90_ms", "tpot_p50_ms", "itl_p99_ms", "output_tok_s", "req_s")
 
 
 def _config_label(config: dict) -> str:
