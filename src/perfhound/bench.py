@@ -78,87 +78,161 @@ def derive_subject(info: dict) -> str:
     return f"server@{version}" if version else "unknown"
 
 
+@dataclass
+class _Target:
+    """One server being measured, and what we know about it."""
+
+    url: str
+    info: dict
+    model: str
+    subject: str
+
+
+async def _target(session: aiohttp.ClientSession, url: str, plan: Plan, subject: str | None) -> _Target:
+    info = await server_info(session, url)
+    model = plan.model or (info.get("models") or ["default"])[0]
+    return _Target(url, info, model, subject or derive_subject(info))
+
+
+async def _run_once(
+    session: aiohttp.ClientSession,
+    conn,
+    plan: Plan,
+    target: _Target,
+    point: float,
+    repeat: int,
+    ids: tuple[int, int],
+    extra_env: dict | None = None,
+    log=print,
+) -> tuple[int, dict]:
+    """Measure one run at one load point, store it, and return (run id, summary metrics)."""
+    machine_id, experiment_id = ids
+    config = {
+        "mode": plan.mode,
+        "concurrency" if plan.mode == "closed" else "rate_per_s": point,
+        "model": target.model,
+        "requests": plan.requests,
+        "warmup": plan.warmup,
+        "input_words": plan.input_words,
+        "output_tokens": plan.output_tokens,
+        "seed": plan.seed,
+        "slo_ttft_ms": plan.slo_ttft_ms,
+        "slo_tpot_ms": plan.slo_tpot_ms,
+    }
+    env = volatile_env() | {"server": target.info} | (extra_env or {})
+    prompts = make_prompts(
+        plan.warmup + plan.requests,
+        plan.input_words,
+        seed=plan.seed,
+        nonce_seed=secrets.randbits(64),  # fresh per run: no cross-run cache hits
+    )
+    started = datetime.now(timezone.utc)
+    if plan.mode == "closed":
+        phase = await run_closed(
+            session, target.url, target.model, prompts, plan.output_tokens,
+            concurrency=int(point), warmup=plan.warmup,
+        )
+    else:
+        phase = await run_open(
+            session, target.url, target.model, prompts, plan.output_tokens,
+            rate_per_s=float(point), warmup=plan.warmup, seed=plan.seed + repeat,
+        )
+    finished = datetime.now(timezone.utc)
+    metrics = summarize(
+        phase.results, phase.wall_s, plan.slo_ttft_ms, plan.slo_tpot_ms,
+        requested_tokens=plan.output_tokens,
+    )
+    if metrics.get("output_len_ok_frac", 1.0) < 1.0:
+        log(f"WARNING: only {metrics['output_len_ok_frac']:.0%} of requests produced "
+            f"{plan.output_tokens} tokens; the server may be ignoring ignore_eos")
+    run_id = db.save_inference_run(
+        conn,
+        db.RunRecord(
+            experiment_id=experiment_id,
+            machine_id=machine_id,
+            workload="inference",
+            subject=target.subject,
+            config=config,
+            env=env,
+            repeat_idx=repeat,
+            started_at=started,
+            finished_at=finished,
+            wall_s=phase.wall_s,
+        ),
+        phase.results,
+        metrics,
+    )
+    log(
+        f"run {run_id}  {target.subject}  repeat {repeat + 1}/{plan.repeats}  {plan.mode}={point:g}  "
+        f"ok {metrics['n_ok']:.0f}/{metrics['n_requests']:.0f}  "
+        f"ttft p50 {metrics.get('ttft_p50_ms', float('nan')):.1f} ms  "
+        f"tpot p50 {metrics.get('tpot_p50_ms', float('nan')):.2f} ms  "
+        f"{metrics.get('output_tok_s', float('nan')):.0f} tok/s"
+    )
+    if plan.cooldown_s:
+        await asyncio.sleep(plan.cooldown_s)
+    return run_id, metrics
+
+
 async def execute(plan: Plan, log=print) -> list[int]:
-    machine = machine_info()
     run_ids: list[int] = []
     async with make_session() as session:
-        info = await server_info(session, plan.base_url)
-        model = plan.model or (info.get("models") or ["default"])[0]
-        subject = plan.subject or derive_subject(info)
+        target = await _target(session, plan.base_url, plan, plan.subject)
         with db.connect() as conn:
-            machine_id = db.upsert_machine(conn, machine)
-            experiment_id = db.get_or_create_experiment(conn, plan.experiment, plan.kind)
+            ids = (db.upsert_machine(conn, machine_info()),
+                   db.get_or_create_experiment(conn, plan.experiment, plan.kind))
             order_rng = random.Random(plan.seed)
             for repeat in range(plan.repeats):
                 points = list(plan.load_points)
                 order_rng.shuffle(points)
                 for point in points:
-                    config = {
-                        "mode": plan.mode,
-                        "concurrency" if plan.mode == "closed" else "rate_per_s": point,
-                        "model": model,
-                        "requests": plan.requests,
-                        "warmup": plan.warmup,
-                        "input_words": plan.input_words,
-                        "output_tokens": plan.output_tokens,
-                        "seed": plan.seed,
-                        "slo_ttft_ms": plan.slo_ttft_ms,
-                        "slo_tpot_ms": plan.slo_tpot_ms,
-                    }
-                    env = volatile_env() | {"server": info}
-                    prompts = make_prompts(
-                        plan.warmup + plan.requests,
-                        plan.input_words,
-                        seed=plan.seed,
-                        nonce_seed=secrets.randbits(64),  # fresh per run: no cross-run cache hits
-                    )
-                    started = datetime.now(timezone.utc)
-                    if plan.mode == "closed":
-                        phase = await run_closed(
-                            session, plan.base_url, model, prompts, plan.output_tokens,
-                            concurrency=int(point), warmup=plan.warmup,
-                        )
-                    else:
-                        phase = await run_open(
-                            session, plan.base_url, model, prompts, plan.output_tokens,
-                            rate_per_s=float(point), warmup=plan.warmup, seed=plan.seed + repeat,
-                        )
-                    finished = datetime.now(timezone.utc)
-                    metrics = summarize(
-                        phase.results, phase.wall_s, plan.slo_ttft_ms, plan.slo_tpot_ms,
-                        requested_tokens=plan.output_tokens,
-                    )
-                    if metrics.get("output_len_ok_frac", 1.0) < 1.0:
-                        log(f"WARNING: only {metrics['output_len_ok_frac']:.0%} of requests produced "
-                            f"{plan.output_tokens} tokens; the server may be ignoring ignore_eos")
-                    run_id = db.save_inference_run(
-                        conn,
-                        db.RunRecord(
-                            experiment_id=experiment_id,
-                            machine_id=machine_id,
-                            workload="inference",
-                            subject=subject,
-                            config=config,
-                            env=env,
-                            repeat_idx=repeat,
-                            started_at=started,
-                            finished_at=finished,
-                            wall_s=phase.wall_s,
-                        ),
-                        phase.results,
-                        metrics,
-                    )
+                    run_id, _ = await _run_once(session, conn, plan, target, point, repeat, ids, log=log)
                     run_ids.append(run_id)
-                    log(
-                        f"run {run_id}  repeat {repeat + 1}/{plan.repeats}  {plan.mode}={point:g}  "
-                        f"ok {metrics['n_ok']:.0f}/{metrics['n_requests']:.0f}  "
-                        f"ttft p50 {metrics.get('ttft_p50_ms', float('nan')):.1f} ms  "
-                        f"tpot p50 {metrics.get('tpot_p50_ms', float('nan')):.2f} ms  "
-                        f"{metrics.get('output_tok_s', float('nan')):.0f} tok/s"
-                    )
-                    if plan.cooldown_s:
-                        await asyncio.sleep(plan.cooldown_s)
     return run_ids
+
+
+async def execute_ab(
+    plan: Plan,
+    b_url: str,
+    a_subject: str | None = None,
+    b_subject: str | None = None,
+    log=print,
+) -> dict[float, dict[str, list[dict]]]:
+    """Measure two servers, A (plan.base_url) and B (b_url), taking turns.
+
+    Each round, at each load point, a coin flip decides whether A or B goes first.
+    If the machine drifts (heats up, a background job starts), neither side
+    consistently gets the earlier, cooler slot, so drift can't pose as a difference
+    between A and B. Rounds = plan.repeats.
+
+    Returns {load point: {"A": [metrics per run], "B": [...]}} for comparing.
+    """
+    out: dict[float, dict[str, list[dict]]] = {p: {"A": [], "B": []} for p in plan.load_points}
+    async with make_session() as session:
+        targets = {
+            "A": await _target(session, plan.base_url, plan, a_subject),
+            "B": await _target(session, b_url, plan, b_subject),
+        }
+        if targets["A"].subject == targets["B"].subject:
+            # Same server software on both sides (e.g. two mocks): label them apart.
+            for arm, t in targets.items():
+                t.subject = f"{t.subject} [{arm}]"
+        with db.connect() as conn:
+            ids = (db.upsert_machine(conn, machine_info()),
+                   db.get_or_create_experiment(conn, plan.experiment, "ab"))
+            coin = random.Random(plan.seed)
+            for repeat in range(plan.repeats):
+                points = list(plan.load_points)
+                coin.shuffle(points)
+                for point in points:
+                    order = ["A", "B"] if coin.random() < 0.5 else ["B", "A"]
+                    for position, arm in enumerate(order):
+                        _, metrics = await _run_once(
+                            session, conn, plan, targets[arm], point, repeat, ids,
+                            extra_env={"ab_arm": arm, "ab_went_first": position == 0}, log=log,
+                        )
+                        out[point][arm].append(metrics)
+    return out
 
 
 def plan_dict(plan: Plan) -> dict:

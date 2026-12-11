@@ -10,25 +10,6 @@ from perfhound import db
 from perfhound.harness.client import RequestResult
 from perfhound.noise import analyze
 
-TEST_DB = "perfhound_test"
-
-
-@pytest.fixture()
-def conn(monkeypatch):
-    try:
-        admin = psycopg.connect("postgresql:///postgres", autocommit=True)
-    except psycopg.OperationalError:
-        pytest.skip("no local Postgres")
-    with admin:
-        admin.execute(f"DROP DATABASE IF EXISTS {TEST_DB}")
-        admin.execute(f"CREATE DATABASE {TEST_DB}")
-    monkeypatch.setenv("PERFHOUND_DSN", f"postgresql:///{TEST_DB}")
-    c = db.connect()
-    db.migrate(c)
-    yield c
-    c.close()
-
-
 def test_migrate_is_idempotent(conn):
     assert db.migrate(conn) == []
 

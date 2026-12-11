@@ -35,7 +35,7 @@ def _add_bench_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mode", choices=("closed", "open"), default="closed")
     p.add_argument("--load", type=_floats, default=(1,),
                    help="comma-separated concurrency levels (closed) or arrival rates per second (open)")
-    p.add_argument("--repeats", type=int, default=1)
+    p.add_argument("--repeats", type=int, default=1, help="repeats per load point (rounds, for ab)")
     p.add_argument("--requests", type=int, default=32, help="measured requests per run")
     p.add_argument("--warmup", type=int, default=4)
     p.add_argument("--input-words", type=int, default=200)
@@ -94,11 +94,23 @@ def cmd_compare(args: argparse.Namespace) -> None:
     print(format_comparison(args.a, args.b, compare_runs(a_runs, b_runs)))
 
 
+def cmd_ab(args: argparse.Namespace) -> None:
+    from perfhound.bench import execute_ab
+    from perfhound.compare import compare_runs, format_comparison
+
+    results = asyncio.run(execute_ab(_plan(args, kind="ab"), args.b_url.rstrip("/"), args.a_subject, args.b_subject))
+    for point, arms in results.items():
+        print()
+        print(f"--- {args.mode}={point:g} ---")
+        print(format_comparison(f"A {args.url}", f"B {args.b_url}", compare_runs(arms["A"], arms["B"])))
+
+
 def cmd_mock(args: argparse.Namespace) -> None:
     from perfhound.mockserver import serve
 
-    print(f"mock server on :{args.port}  ttft={args.ttft_ms}ms itl={args.itl_ms}ms slots={args.slots or 'unlimited'}")
-    serve(args.port, args.ttft_ms, args.itl_ms, args.slots)
+    print(f"mock server on :{args.port}  ttft={args.ttft_ms}ms itl={args.itl_ms}ms "
+          f"slots={args.slots or 'unlimited'} jitter=+/-{args.jitter_pct}%")
+    serve(args.port, args.ttft_ms, args.itl_ms, args.slots, args.jitter_pct)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -122,11 +134,19 @@ def main(argv: list[str] | None = None) -> None:
     comp.add_argument("--b", required=True, help="runs for B, e.g. aa-mac-v1@1[8:]")
     comp.set_defaults(func=cmd_compare)
 
+    ab = sub.add_parser("ab", help="measure two servers taking turns (coin flip per round), then compare")
+    _add_bench_args(ab)
+    ab.add_argument("--b-url", required=True, help="server B base URL (--url is server A)")
+    ab.add_argument("--a-subject", help="label for A (default: derived from the server)")
+    ab.add_argument("--b-subject", help="label for B (default: derived from the server)")
+    ab.set_defaults(func=cmd_ab)
+
     mock = sub.add_parser("mock-server", help="fake streaming server with known latencies")
     mock.add_argument("--port", type=int, default=8099)
     mock.add_argument("--ttft-ms", type=float, default=50.0)
     mock.add_argument("--itl-ms", type=float, default=10.0)
     mock.add_argument("--slots", type=int, default=0, help="max concurrent requests (0 = unlimited)")
+    mock.add_argument("--jitter-pct", type=float, default=0.0, help="each delay varies randomly by +/- this percent")
     mock.set_defaults(func=cmd_mock)
 
     args = parser.parse_args(argv)
