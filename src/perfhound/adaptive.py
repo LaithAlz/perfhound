@@ -49,6 +49,42 @@ def decide(a: list[float], b: list[float], checkpoints=CHECKPOINTS, confidence=C
     return Decision("CONTINUE", rounds, c)
 
 
+# ------------------------------------------------------------- the real runner
+
+async def run_until_clear(
+    plan, b_url: str, metric: str, a_subject=None, b_subject=None, checkpoints=CHECKPOINTS, log=print
+) -> tuple[Decision, dict[str, list[dict]]]:
+    """A/B with taking turns (bench.execute_ab), peeking only at the checkpoints.
+
+    One main metric decides when to stop: checking several at every peek would give
+    luck several chances. The others are still reported at the end, for information.
+    """
+    from perfhound.bench import execute_ab
+
+    if len(plan.load_points) != 1:
+        raise ValueError("run-until-clear compares at one load point; pass a single --load value")
+    plan.repeats = max(checkpoints)  # the most rounds we'll ever run
+    decisions: list[Decision] = []
+
+    def after_round(out) -> bool:
+        arms = next(iter(out.values()))
+        a = [r[metric] for r in arms["A"] if metric in r]
+        b = [r[metric] for r in arms["B"] if metric in r]
+        if len(a) != len(arms["A"]) or len(b) != len(arms["B"]):
+            raise ValueError(f"metric {metric!r} missing from some runs")
+        d = decide(a, b, checkpoints)
+        if d is None:
+            return False
+        c = d.comparison
+        log(f"  peek at round {d.rounds}: {metric} {c.change_pct:+.1f}% "
+            f"(could really be {c.low_pct:+.1f}% to {c.high_pct:+.1f}%, 99% range) -> {d.outcome}")
+        decisions.append(d)
+        return d.outcome != "CONTINUE"
+
+    out = await execute_ab(plan, b_url, a_subject, b_subject, log=log, after_round=after_round)
+    return decisions[-1], next(iter(out.values()))
+
+
 # ------------------------------------------------------------------ simulation
 
 @dataclass

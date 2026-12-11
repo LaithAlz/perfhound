@@ -197,6 +197,7 @@ async def execute_ab(
     a_subject: str | None = None,
     b_subject: str | None = None,
     log=print,
+    after_round=None,
 ) -> dict[float, dict[str, list[dict]]]:
     """Measure two servers, A (plan.base_url) and B (b_url), taking turns.
 
@@ -204,6 +205,9 @@ async def execute_ab(
     If the machine drifts (heats up, a background job starts), neither side
     consistently gets the earlier, cooler slot, so drift can't pose as a difference
     between A and B. Rounds = plan.repeats.
+
+    after_round(out) is called after each round; if it returns True, we stop early.
+    That's how "run until clear" plugs in (see adaptive.py).
 
     Returns {load point: {"A": [metrics per run], "B": [...]}} for comparing.
     """
@@ -232,6 +236,8 @@ async def execute_ab(
                             extra_env={"ab_arm": arm, "ab_went_first": position == 0}, log=log,
                         )
                         out[point][arm].append(metrics)
+                if after_round is not None and after_round(out):
+                    break
     return out
 
 

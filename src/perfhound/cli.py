@@ -98,6 +98,20 @@ def cmd_ab(args: argparse.Namespace) -> None:
     from perfhound.bench import execute_ab
     from perfhound.compare import compare_runs, format_comparison
 
+    if args.until_clear:
+        from perfhound.adaptive import run_until_clear
+
+        decision, arms = asyncio.run(run_until_clear(
+            _plan(args, kind="ab"), args.b_url.rstrip("/"), args.metric, args.a_subject, args.b_subject))
+        c = decision.comparison
+        print()
+        print(f"DECISION after {decision.rounds} rounds, on {args.metric}: {decision.outcome}  "
+              f"({c.change_pct:+.1f}%, could really be {c.low_pct:+.1f}% to {c.high_pct:+.1f}%)")
+        print()
+        print("All metrics, for information only (they did not decide when to stop):")
+        print(format_comparison(f"A {args.url}", f"B {args.b_url}", compare_runs(arms["A"], arms["B"])))
+        return
+
     results = asyncio.run(execute_ab(_plan(args, kind="ab"), args.b_url.rstrip("/"), args.a_subject, args.b_subject))
     for point, arms in results.items():
         print()
@@ -139,6 +153,10 @@ def main(argv: list[str] | None = None) -> None:
     ab.add_argument("--b-url", required=True, help="server B base URL (--url is server A)")
     ab.add_argument("--a-subject", help="label for A (default: derived from the server)")
     ab.add_argument("--b-subject", help="label for B (default: derived from the server)")
+    ab.add_argument("--until-clear", action="store_true",
+                    help="stop early once the answer is clear (peeks at rounds 3, 6, 12, 24; ignores --repeats)")
+    ab.add_argument("--metric", default="output_tok_s",
+                    help="with --until-clear: the one number that decides when to stop")
     ab.set_defaults(func=cmd_ab)
 
     mock = sub.add_parser("mock-server", help="fake streaming server with known latencies")

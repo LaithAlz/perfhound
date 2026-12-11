@@ -71,3 +71,24 @@ def test_ab_order_is_coin_flipped_and_recorded(conn):
     assert set(firsts) == {"A", "B"}  # and it isn't always the same side
     # Both mocks report the same software, so the runner labels them apart.
     assert {subject for _, subject, _, _ in rows} == {"server@mock [A]", "server@mock [B]"}
+
+
+def test_run_until_clear_stops_early_on_an_obvious_change(conn):
+    from perfhound.adaptive import run_until_clear
+    from perfhound.mockserver import build_app
+
+    async def go():
+        a_runner, a_url = await _start(build_app(20, 4, jitter_pct=10))
+        b_runner, b_url = await _start(build_app(25, 5, jitter_pct=10))  # 25% slower
+        try:
+            plan = Plan(base_url=a_url, experiment="ab-until-clear", load_points=(4,),
+                        requests=16, warmup=2, output_tokens=16, seed=5)
+            return await run_until_clear(plan, b_url, "output_tok_s", log=lambda *_: None)
+        finally:
+            await a_runner.cleanup()
+            await b_runner.cleanup()
+
+    decision, arms = asyncio.run(go())
+    assert decision.outcome == "REAL"
+    assert decision.rounds == 3  # obvious after the first peek: no need for 24 rounds
+    assert len(arms["A"]) == len(arms["B"]) == 3
