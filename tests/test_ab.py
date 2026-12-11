@@ -28,7 +28,7 @@ def _run_ab(a_ms: tuple[float, float], b_ms: tuple[float, float]):
         try:
             plan = Plan(
                 base_url=a_url, experiment="ab-test", load_points=(4,), repeats=ROUNDS,
-                requests=16, warmup=2, output_tokens=16, seed=3,
+                requests=16, warmup=2, output_tokens=16, seed=3, allow_busy=True,
             )
             return await execute_ab(plan, b_url, log=lambda *_: None)
         finally:
@@ -82,7 +82,7 @@ def test_run_until_clear_stops_early_on_an_obvious_change(conn):
         b_runner, b_url = await _start(build_app(25, 5, jitter_pct=10))  # 25% slower
         try:
             plan = Plan(base_url=a_url, experiment="ab-until-clear", load_points=(4,),
-                        requests=16, warmup=2, output_tokens=16, seed=5)
+                        requests=16, warmup=2, output_tokens=16, seed=5, allow_busy=True)
             return await run_until_clear(plan, b_url, "output_tok_s", log=lambda *_: None)
         finally:
             await a_runner.cleanup()

@@ -44,6 +44,9 @@ def _add_bench_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--slo-ttft-ms", type=float)
     p.add_argument("--slo-tpot-ms", type=float)
     p.add_argument("--cooldown-s", type=float, default=0.0)
+    p.add_argument("--allow-busy", action="store_true", help="measure even if the machine is busy")
+    p.add_argument("--max-load", type=float,
+                   help="busy above this load average (default: number of performance cores)")
 
 
 def _plan(args: argparse.Namespace, kind: str):
@@ -66,6 +69,8 @@ def _plan(args: argparse.Namespace, kind: str):
         slo_ttft_ms=args.slo_ttft_ms,
         slo_tpot_ms=args.slo_tpot_ms,
         cooldown_s=args.cooldown_s,
+        allow_busy=args.allow_busy,
+        max_load=args.max_load,
     )
 
 
@@ -168,7 +173,13 @@ def main(argv: list[str] | None = None) -> None:
     mock.set_defaults(func=cmd_mock)
 
     args = parser.parse_args(argv)
-    args.func(args)
+    from perfhound.bench import BusyMachineError
+
+    try:
+        args.func(args)
+    except BusyMachineError as e:
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

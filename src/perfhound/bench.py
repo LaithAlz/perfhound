@@ -9,8 +9,10 @@ load points instead of always landing on whichever one runs last.
 from __future__ import annotations
 
 import asyncio
+import os
 import random
 import secrets
+import subprocess
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 
@@ -42,6 +44,45 @@ class Plan:
     slo_ttft_ms: float | None = None
     slo_tpot_ms: float | None = None
     cooldown_s: float = 0.0
+    allow_busy: bool = False  # skip the quiet-machine check
+    max_load: float | None = None  # busy threshold; default = number of performance cores
+
+
+class BusyMachineError(RuntimeError):
+    pass
+
+
+def ensure_quiet(plan: Plan, machine: dict) -> None:
+    """Refuse to start an experiment on a busy machine.
+
+    Why: other programs compete for the CPU and their activity comes and goes, so
+    they add noise and drift that look like performance changes. (We learned this
+    the hard way: the first noise study ran at load average 9 to 47 because of
+    background Docker containers.)
+
+    "Busy" = 1-minute load average above the number of performance cores (4 on the
+    M5). Checked once, before the experiment starts. Not before every run: the load
+    average is a 1-minute average that also counts the server we are measuring, so
+    right after a run it is high because of our own test.
+    """
+    if plan.allow_busy:
+        return
+    limit = plan.max_load or machine.get("perf_cores") or machine.get("logical_cpus") or 4
+    load = os.getloadavg()[0]
+    if load > limit:
+        raise BusyMachineError(
+            f"machine is busy: load average {load:.1f} is above {limit:g}. Other programs would add "
+            f"noise to the measurements.\nBusiest processes right now:\n{_top_processes()}\n"
+            f"Quit them and wait a minute, or pass --allow-busy to measure anyway."
+        )
+
+
+def _top_processes(n: int = 5) -> str:
+    try:
+        out = subprocess.run(["ps", "-Ao", "pcpu,comm", "-r"], capture_output=True, text=True, timeout=5).stdout
+        return "\n".join("  " + line.strip() for line in out.splitlines()[1 : n + 1])
+    except (OSError, subprocess.SubprocessError):
+        return "  (could not list processes)"
 
 
 async def _get_json(session: aiohttp.ClientSession, url: str) -> dict | None:
@@ -175,6 +216,7 @@ async def _run_once(
 
 
 async def execute(plan: Plan, log=print) -> list[int]:
+    ensure_quiet(plan, machine_info())
     run_ids: list[int] = []
     async with make_session() as session:
         target = await _target(session, plan.base_url, plan, plan.subject)
@@ -211,6 +253,7 @@ async def execute_ab(
 
     Returns {load point: {"A": [metrics per run], "B": [...]}} for comparing.
     """
+    ensure_quiet(plan, machine_info())
     out: dict[float, dict[str, list[dict]]] = {p: {"A": [], "B": []} for p in plan.load_points}
     async with make_session() as session:
         targets = {
