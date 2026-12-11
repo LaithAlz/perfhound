@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 import psycopg
 
-from perfhound.noise import REPORT_METRICS, mde_pct, t_quantiles
+from perfhound.noise import REPORT_METRICS, mde_pct, t_multiplier
 
 # For these, a bigger number is good. For everything else (latencies), smaller is good.
 HIGHER_IS_BETTER = {"output_tok_s", "req_s", "goodput_req_s", "slo_attainment"}
@@ -41,7 +41,7 @@ class Comparison:
     runs_needed: int | None  # per side, to catch a change this size; None if hopeless
 
 
-def compare(a: list[float], b: list[float]) -> Comparison:
+def compare(a: list[float], b: list[float], confidence: float = 0.95) -> Comparison:
     a_arr, b_arr = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
     n_a, n_b = len(a_arr), len(b_arr)
     if n_a < 2 or n_b < 2:
@@ -57,9 +57,9 @@ def compare(a: list[float], b: list[float]) -> Comparison:
     var_b = b_arr.var(ddof=1) / n_b
     gap_uncertainty = math.sqrt(var_a + var_b)
 
-    # 3. Widen it into a 95% range. With few runs we are less sure of the wobble
-    #    itself, so the multiplier (t) is bigger than the usual 1.96.
-    t = t_quantiles(_welch_df(var_a, var_b, n_a, n_b))[0]
+    # 3. Widen it into a 95% range (or 99%, stricter). With few runs we are less sure
+    #    of the wobble itself, so the multiplier (t) is bigger than the usual 1.96.
+    t = t_multiplier(_welch_df(var_a, var_b, n_a, n_b), confidence)
     margin_pct = t * gap_uncertainty / mean_a * 100
     low_pct, high_pct = change_pct - margin_pct, change_pct + margin_pct
 

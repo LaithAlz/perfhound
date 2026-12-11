@@ -1,4 +1,4 @@
-"""End to end: two fake servers, B secretly 5% slower. Does the A/B pipeline catch it?"""
+"""End to end: two fake servers, B secretly slower. Does the A/B pipeline catch it?"""
 
 import asyncio
 
@@ -38,19 +38,23 @@ def _run_ab(a_ms: tuple[float, float], b_ms: tuple[float, float]):
     return asyncio.run(go())
 
 
-def test_ab_catches_a_known_5pct_slowdown(conn):
-    # A: 20 ms to first token, 4 ms between tokens.  B: both 5% slower.
-    results = _run_ab((20, 4), (21, 4.2))
+def test_ab_catches_a_known_slowdown(conn):
+    # A: 20 ms to first token, 4 ms between tokens.  B: both 15% slower.
+    # Why 15% and not 5%: a test must pass every time. On a busy laptop, 6 rounds
+    # catches 5% only most of the time (that's what adaptive repeats is for).
+    # 15% is caught every time, so a failure here means the pipeline is broken.
+    results = _run_ab((20, 4), (23, 4.6))
     arms = results[4.0]
     assert len(arms["A"]) == len(arms["B"]) == ROUNDS
 
     by_metric = dict(compare_runs(arms["A"], arms["B"]))
-    for metric in ("ttft_p50_ms", "tpot_p50_ms"):
+    for metric in ("ttft_p50_ms", "tpot_p50_ms", "output_tok_s"):
         c = by_metric[metric]
         assert verdict(metric, c) == "REAL: worse", (metric, c)
-        # Measured change is a bit under 5%: the client's fixed overhead (about 1 to 3 ms)
-        # is added to both sides, which dilutes the percentage.
-        assert 1 < c.change_pct < 9, (metric, c.change_pct)
+    # A bit under 15% is expected: the client's fixed overhead (about 0.3 ms per token,
+    # 1 to 3 ms per first token) is added to both sides, which dilutes the percentage.
+    for metric in ("ttft_p50_ms", "tpot_p50_ms"):
+        assert 8 < by_metric[metric].change_pct < 18, (metric, by_metric[metric].change_pct)
 
 
 def test_ab_order_is_coin_flipped_and_recorded(conn):

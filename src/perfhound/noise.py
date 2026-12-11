@@ -45,6 +45,24 @@ _T80 = (1.376, 1.061, 0.978, 0.941, 0.920, 0.906, 0.896, 0.889, 0.883, 0.879,
         0.859, 0.858, 0.858, 0.857, 0.856, 0.856, 0.855, 0.855, 0.854, 0.854)
 
 
+# t_0.995, for 99% ranges (used when we peek at results several times).
+_T995 = (63.657, 9.925, 5.841, 4.604, 4.032, 3.707, 3.499, 3.355, 3.250, 3.169,
+         3.106, 3.055, 3.012, 2.977, 2.947, 2.921, 2.898, 2.878, 2.861, 2.845,
+         2.831, 2.819, 2.807, 2.797, 2.787, 2.779, 2.771, 2.763, 2.756, 2.750)
+Z_995 = 2.575829
+
+
+def t_multiplier(df: int, confidence: float = 0.95) -> float:
+    """How many 'uncertainties' wide a two-sided range must be: about 2 for 95%, 2.6 for 99%."""
+    if df < 1:
+        raise ValueError("need at least 2 runs per side")
+    if confidence == 0.95:
+        return _T975[df - 1] if df <= len(_T975) else Z_ALPHA
+    if confidence == 0.99:
+        return _T995[df - 1] if df <= len(_T995) else Z_995
+    raise ValueError("confidence must be 0.95 or 0.99")
+
+
 def t_quantiles(df: int) -> tuple[float, float]:
     """(t_0.975, t_0.80) for df degrees of freedom; normal values beyond the table."""
     if df < 1:
