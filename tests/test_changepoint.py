@@ -1,0 +1,55 @@
+"""Change points planted in fake histories: does the detector find them, and only them?"""
+
+import numpy as np
+
+from perfhound.changepoint import find_change_points, split_scores
+
+
+def _history(levels, seed=0, cv=0.03):
+    """levels = [(how many versions, true value), ...], plus 3% random wobble."""
+    rng = np.random.default_rng(seed)
+    return np.concatenate([rng.normal(v, v * cv, n) for n, v in levels])
+
+
+def test_finds_a_single_planted_drop():
+    x = _history([(30, 140), (30, 126)])  # 10% slower from version 30 on
+    cps = find_change_points(x)
+    assert len(cps) == 1
+    assert abs(cps[0].index - 30) <= 1
+    assert -13 < cps[0].change_pct < -7
+
+
+def test_finds_two_planted_changes():
+    # Slower at 25, fixed at 50. With this seed, noise also makes a lasting-looking bump
+    # at 41, which the detector flags (a fluke, about 1 in 200). That's why detected
+    # change points are only suspects, confirmed by an A/B rerun before anyone is
+    # alerted. So this test demands that both planted changes are found, and allows
+    # an occasional extra suspect.
+    x = _history([(25, 140), (25, 126), (25, 140)])
+    idx = [cp.index for cp in find_change_points(x)]
+    for planted in (25, 50):
+        assert any(abs(i - planted) <= 1 for i in idx), (planted, idx)
+
+
+def test_false_alarm_rate_on_pure_noise_is_low():
+    flagged = sum(
+        bool(find_change_points(_history([(60, 140)], seed=s), shuffles=199, seed=s))
+        for s in range(100)
+    )
+    assert flagged <= 5  # designed for about 1 to 2 in 100
+
+
+def test_pure_noise_has_no_change_points():
+    x = _history([(60, 140)], seed=3)
+    assert find_change_points(x) == []
+
+
+def test_one_weird_value_is_not_a_change_point():
+    x = _history([(60, 140)], seed=4)
+    x[30] = 100  # one very slow run that bounces straight back
+    assert find_change_points(x) == []
+
+
+def test_split_scores_peak_at_the_true_split():
+    x = np.array([10.0] * 10 + [20.0] * 10) + np.tile([0.1, -0.1], 10)
+    assert split_scores(x).argmax() == 10

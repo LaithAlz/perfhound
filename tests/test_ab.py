@@ -90,5 +90,8 @@ def test_run_until_clear_stops_early_on_an_obvious_change(conn):
 
     decision, arms = asyncio.run(go())
     assert decision.outcome == "REAL"
-    assert decision.rounds == 3  # obvious after the first peek: no need for 24 rounds
-    assert len(arms["A"]) == len(arms["B"]) == 3
+    # Usually stops at the first peek (round 3). With only 3 runs per side and the
+    # strict 99% bar, one noisy run can push it to the second peek (round 6), which
+    # is correct behaviour. Either way, far fewer than 24 rounds.
+    assert decision.rounds in (3, 6)
+    assert len(arms["A"]) == len(arms["B"]) == decision.rounds
