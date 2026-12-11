@@ -85,6 +85,15 @@ def cmd_noise(args: argparse.Namespace) -> None:
         print(format_report(*analyze(conn, args.experiment)))
 
 
+def cmd_compare(args: argparse.Namespace) -> None:
+    from perfhound.compare import Selector, compare_runs, format_comparison, load_runs
+
+    a_sel, b_sel = Selector.parse(args.a), Selector.parse(args.b)
+    with db.connect() as conn:
+        a_runs, b_runs = load_runs(conn, a_sel), load_runs(conn, b_sel)
+    print(format_comparison(args.a, args.b, compare_runs(a_runs, b_runs)))
+
+
 def cmd_mock(args: argparse.Namespace) -> None:
     from perfhound.mockserver import serve
 
@@ -107,6 +116,11 @@ def main(argv: list[str] | None = None) -> None:
     _add_bench_args(noise)
     noise.add_argument("--analyze-only", action="store_true", help="skip running, just analyze stored runs")
     noise.set_defaults(func=cmd_noise)
+
+    comp = sub.add_parser("compare", help="is group B really different from group A, or just noise?")
+    comp.add_argument("--a", required=True, help="runs for A, e.g. aa-mac-v1@1[:8]")
+    comp.add_argument("--b", required=True, help="runs for B, e.g. aa-mac-v1@1[8:]")
+    comp.set_defaults(func=cmd_compare)
 
     mock = sub.add_parser("mock-server", help="fake streaming server with known latencies")
     mock.add_argument("--port", type=int, default=8099)
