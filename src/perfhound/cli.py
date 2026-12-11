@@ -45,6 +45,12 @@ def _add_bench_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--slo-tpot-ms", type=float)
     p.add_argument("--cooldown-s", type=float, default=0.0)
     p.add_argument("--allow-busy", action="store_true", help="measure even if the machine is busy")
+    p.add_argument("--allow-battery", action="store_true", help="measure even on battery power")
+    p.add_argument("--allow-low-power", action="store_true", help="measure even in Low Power Mode")
+    p.add_argument("--no-soak", action="store_true",
+                   help="skip warming up until steady before measuring")
+    p.add_argument("--soak-max-min", type=float, default=15.0,
+                   help="longest to wait for the machine to be steady (minutes)")
     p.add_argument("--max-load", type=float,
                    help="busy above this load average (default: number of performance cores)")
 
@@ -70,7 +76,11 @@ def _plan(args: argparse.Namespace, kind: str):
         slo_tpot_ms=args.slo_tpot_ms,
         cooldown_s=args.cooldown_s,
         allow_busy=args.allow_busy,
+        allow_battery=args.allow_battery,
+        allow_low_power=args.allow_low_power,
         max_load=args.max_load,
+        soak=not args.no_soak,
+        soak_max_s=args.soak_max_min * 60,
     )
 
 

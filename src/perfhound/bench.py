@@ -13,6 +13,7 @@ import os
 import random
 import secrets
 import subprocess
+import time
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 
@@ -44,36 +45,57 @@ class Plan:
     slo_ttft_ms: float | None = None
     slo_tpot_ms: float | None = None
     cooldown_s: float = 0.0
-    allow_busy: bool = False  # skip the quiet-machine check
+    allow_busy: bool = False  # skip the load check
+    allow_battery: bool = False  # skip the on-battery check
+    allow_low_power: bool = False  # skip the Low Power Mode check
     max_load: float | None = None  # busy threshold; default = number of performance cores
+    soak: bool = False  # warm up with throwaway runs until steady before measuring
+    soak_max_s: float = 900.0  # give up waiting after this long (and say so)
+    soak_tolerance_pct: float = 5.0  # see steady.py
 
 
 class BusyMachineError(RuntimeError):
     pass
 
 
-def ensure_quiet(plan: Plan, machine: dict) -> None:
-    """Refuse to start an experiment on a busy machine.
+def ensure_quiet(plan: Plan, machine: dict, env: dict | None = None) -> None:
+    """Refuse to start an experiment when the machine isn't in a fair state to measure.
 
-    Why: other programs compete for the CPU and their activity comes and goes, so
-    they add noise and drift that look like performance changes. (We learned this
-    the hard way: the first noise study ran at load average 9 to 47 because of
-    background Docker containers.)
+    Three checks, each with its own override flag:
 
-    "Busy" = 1-minute load average above the number of performance cores (4 on the
-    M5). Checked once, before the experiment starts. Not before every run: the load
-    average is a 1-minute average that also counts the server we are measuring, so
-    right after a run it is high because of our own test.
+    busy         1-minute load average above the number of performance cores (4 on
+                 the M5). Other programs compete for the CPU and come and go, adding
+                 noise and drift. (Study 1 ran at load 9 to 47 because of Docker.)
+    battery      On battery, macOS may slow the chip to save power.
+    low power    Low Power Mode deliberately slows the chip. (Study 2 ran on battery
+                 with Low Power Mode on: 20% slower and noisier.)
+
+    The harness recorded all three on every run from the start; the lesson was that
+    a condition that can corrupt results must be checked, not just recorded.
+
+    Checked once, before the experiment starts. Not before every run: the load average
+    is a 1-minute average that also counts the server we are measuring, so right after
+    a run it is high because of our own test.
     """
-    if plan.allow_busy:
-        return
-    limit = plan.max_load or machine.get("perf_cores") or machine.get("logical_cpus") or 4
-    load = os.getloadavg()[0]
-    if load > limit:
+    env = volatile_env() if env is None else env
+    problems = []
+    if not plan.allow_busy:
+        limit = plan.max_load or machine.get("perf_cores") or machine.get("logical_cpus") or 4
+        load = os.getloadavg()[0]
+        if load > limit:
+            problems.append(
+                f"machine is busy: load average {load:.1f} is above {limit:g} (--allow-busy to ignore).\n"
+                f"  Busiest processes right now:\n{_top_processes()}"
+            )
+    power = env.get("power_source")
+    if not plan.allow_battery and power and "battery" in power.lower():
+        problems.append("running on battery: plug in the charger (--allow-battery to ignore).")
+    if not plan.allow_low_power and env.get("low_power_mode"):
+        problems.append("Low Power Mode is on: turn it off in System Settings > Battery "
+                        "(--allow-low-power to ignore).")
+    if problems:
         raise BusyMachineError(
-            f"machine is busy: load average {load:.1f} is above {limit:g}. Other programs would add "
-            f"noise to the measurements.\nBusiest processes right now:\n{_top_processes()}\n"
-            f"Quit them and wait a minute, or pass --allow-busy to measure anyway."
+            "the machine isn't in a fair state to measure:\n- " + "\n- ".join(problems)
         )
 
 
@@ -145,6 +167,7 @@ async def _run_once(
     ids: tuple[int, int],
     extra_env: dict | None = None,
     log=print,
+    tag: str | None = None,
 ) -> tuple[int, dict]:
     """Measure one run at one load point, store it, and return (run id, summary metrics)."""
     machine_id, experiment_id = ids
@@ -204,7 +227,7 @@ async def _run_once(
         metrics,
     )
     log(
-        f"run {run_id}  {target.subject}  repeat {repeat + 1}/{plan.repeats}  {plan.mode}={point:g}  "
+        f"run {run_id}  {target.subject}  {tag or f'repeat {repeat + 1}/{plan.repeats}'}  {plan.mode}={point:g}  "
         f"ok {metrics['n_ok']:.0f}/{metrics['n_requests']:.0f}  "
         f"ttft p50 {metrics.get('ttft_p50_ms', float('nan')):.1f} ms  "
         f"tpot p50 {metrics.get('tpot_p50_ms', float('nan')):.2f} ms  "
@@ -215,6 +238,43 @@ async def _run_once(
     return run_id, metrics
 
 
+async def _soak(session, conn, plan: Plan, target: _Target, machine_id: int, log=print) -> dict:
+    """Throwaway runs until the machine stops changing (see steady.py).
+
+    Runs at the plan's heaviest load point, since that heats the machine most.
+    Soak runs are stored under their own experiment, "<experiment>:soak", so they
+    never mix into the results but the warm-up curve is kept for later study.
+    Returns a summary that gets attached to every measured run's env.
+    """
+    from perfhound.steady import block_change_pct, is_steady
+
+    if not plan.soak:
+        return {"soak": False}
+    ids = (machine_id, db.get_or_create_experiment(conn, f"{plan.experiment}:soak", "soak"))
+    point = max(plan.load_points)
+    values: list[float] = []
+    start = time.monotonic()
+    steady = False
+    while time.monotonic() - start < plan.soak_max_s:
+        _, metrics = await _run_once(session, conn, plan, target, point, len(values), ids,
+                                     extra_env={"soak": True}, log=log, tag=f"soak {len(values) + 1}")
+        values.append(metrics.get("output_tok_s", float("nan")))
+        if is_steady(values, tolerance_pct=plan.soak_tolerance_pct):
+            steady = True
+            break
+    change = block_change_pct(values)
+    elapsed = time.monotonic() - start
+    if steady:
+        log(f"steady after {len(values)} soak runs ({elapsed / 60:.1f} min): "
+            f"last 3 vs 3 before {change:+.1f}%. Measuring now.")
+    else:
+        log(f"WARNING: not steady after {elapsed / 60:.1f} min ({len(values)} soak runs, "
+            f"last change {change if change is None else f'{change:+.1f}%'}). Measuring anyway; "
+            f"results may still include warm-up drift.")
+    return {"soak": True, "soak_steady": steady, "soak_runs": len(values),
+            "soak_s": round(elapsed, 1), "soak_last_change_pct": change}
+
+
 async def execute(plan: Plan, log=print) -> list[int]:
     ensure_quiet(plan, machine_info())
     run_ids: list[int] = []
@@ -223,12 +283,14 @@ async def execute(plan: Plan, log=print) -> list[int]:
         with db.connect() as conn:
             ids = (db.upsert_machine(conn, machine_info()),
                    db.get_or_create_experiment(conn, plan.experiment, plan.kind))
+            soak_env = await _soak(session, conn, plan, target, ids[0], log)
             order_rng = random.Random(plan.seed)
             for repeat in range(plan.repeats):
                 points = list(plan.load_points)
                 order_rng.shuffle(points)
                 for point in points:
-                    run_id, _ = await _run_once(session, conn, plan, target, point, repeat, ids, log=log)
+                    run_id, _ = await _run_once(session, conn, plan, target, point, repeat, ids,
+                                                extra_env=soak_env, log=log)
                     run_ids.append(run_id)
     return run_ids
 
@@ -267,6 +329,8 @@ async def execute_ab(
         with db.connect() as conn:
             ids = (db.upsert_machine(conn, machine_info()),
                    db.get_or_create_experiment(conn, plan.experiment, "ab"))
+            # Soak against A only: the heat belongs to the machine, not to one server.
+            soak_env = await _soak(session, conn, plan, targets["A"], ids[0], log)
             coin = random.Random(plan.seed)
             for repeat in range(plan.repeats):
                 points = list(plan.load_points)
@@ -276,7 +340,7 @@ async def execute_ab(
                     for position, arm in enumerate(order):
                         _, metrics = await _run_once(
                             session, conn, plan, targets[arm], point, repeat, ids,
-                            extra_env={"ab_arm": arm, "ab_went_first": position == 0}, log=log,
+                            extra_env=soak_env | {"ab_arm": arm, "ab_went_first": position == 0}, log=log,
                         )
                         out[point][arm].append(metrics)
                 if after_round is not None and after_round(out):
