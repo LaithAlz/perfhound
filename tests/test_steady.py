@@ -73,3 +73,64 @@ def test_soak_runs_first_and_is_kept_apart(conn):
     # The fake server is steady from the first run; the soak still lasts the minimum time,
     # because "not changing yet" can't be told apart from "done changing" (study 4).
     assert all(r[4] >= 1.0 for r in real)
+
+
+# --- GPU: watch the temperature (D51) ---
+
+from perfhound.steady import gpu_settled
+
+# Smoke test 1 on the A10, roughly: (seconds, °C, MHz)
+SMOKE_GPU = [(0, 37.8, 1695), (15, 46.3, 1695), (30, 47.8, 1695), (60, 52.4, 1695)]
+
+
+def test_gpu_still_heating_is_not_settled():
+    assert not gpu_settled(SMOKE_GPU)  # +14.6°C over the last minute
+
+
+def test_gpu_flat_for_a_minute_is_settled():
+    flat = SMOKE_GPU + [(90, 61.0, 1695), (120, 61.4, 1695), (150, 61.6, 1680)]
+    assert gpu_settled(flat)  # +0.6°C since t=90, clock within 1%
+
+
+def test_gpu_needs_a_full_minute_of_readings():
+    assert not gpu_settled([(0, 60.0, 1695), (30, 60.0, 1695)])
+
+
+def test_gpu_clock_dropping_is_not_settled():
+    # Temperature flat, but the chip is slowing itself down: that's throttling, not settled.
+    assert not gpu_settled([(0, 80.0, 1695), (60, 80.2, 1500)])
+
+
+def test_gpu_soak_waits_for_the_temperature(conn, monkeypatch):
+    from aiohttp import web
+
+    from perfhound import bench
+    from perfhound.bench import Plan, execute
+    from perfhound.mockserver import build_app
+
+    # A fake GPU: heats 5°C per reading for 6 readings, then holds at 70°C.
+    temps = iter([40, 45, 50, 55, 60, 65] + [70] * 1000)
+    monkeypatch.setattr(bench, "_gpu_temp_clock", lambda: (float(next(temps)), 1695.0))
+    monkeypatch.setattr(bench, "ensure_quiet", lambda *a, **k: None)
+
+    async def go():
+        runner = web.AppRunner(build_app(5, 1))
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+        try:
+            plan = Plan(base_url=url, experiment="gpu-soak-test", load_points=(1,), repeats=1,
+                        requests=8, warmup=1, output_tokens=8, soak=True, soak_gpu_window_s=0.2)
+            return await execute(plan, log=lambda *_: None)
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(go())
+    env = conn.execute(
+        "SELECT r.env FROM runs r JOIN experiments e ON e.id = r.experiment_id WHERE e.name = 'gpu-soak-test'"
+    ).fetchone()[0]
+    assert env["soak_rule"] == "gpu_temperature" and env["soak_steady"]
+    assert env["soak_runs"] > 5  # never stopped while it was still heating
+    curve = env["soak_gpu"]
+    assert curve[0][1] == 40 and curve[-1][1] == 70  # the warm-up curve is kept with every run

@@ -56,6 +56,7 @@ class Plan:
     soak_min_s: float = 600.0  # always warm up at least this long (see _soak)
     soak_max_s: float = 1500.0  # give up waiting after this long (and say so)
     soak_tolerance_pct: float = 5.0  # see steady.py
+    soak_gpu_window_s: float = 60.0  # GPU: settled when temperature rose < 1°C over this long
 
 
 class BusyMachineError(RuntimeError):
@@ -298,34 +299,70 @@ async def _soak(session, store, plan: Plan, target: _Target, machine_id: int, lo
     The steady check only starts counting once soak_min_s has passed. The real fix
     is to watch the heat itself (temperature and clock speed), planned for the GPU,
     where nvidia-smi reports both without admin rights.
+
+    On a GPU machine that is what happens (D51): after each soak run we read the
+    temperature and clock, and stop once the temperature rose less than 1°C over the
+    last soak_gpu_window_s seconds with the clock steady (steady.gpu_settled).
+    soak_min_s does not apply there: a cold GPU's temperature is visibly rising, so
+    it can't be mistaken for settled the way throughput was on the Mac.
     """
-    from perfhound.steady import block_change_pct, is_steady
+    from perfhound.steady import block_change_pct, gpu_settled, is_steady
 
     if not plan.soak:
         return {"soak": False}
     ids = (machine_id, store.experiment(f"{plan.experiment}:soak", "soak"))
     point = max(plan.load_points)
     values: list[float] = []
+    gpu: list[tuple[float, float, float]] = []  # (seconds since start, °C, MHz)
     start = time.monotonic()
+    first = _gpu_temp_clock()
+    rule = "gpu_temperature" if first else "throughput"
+    if first:
+        gpu.append((0.0, *first))
     steady = False
     while time.monotonic() - start < plan.soak_max_s:
         _, metrics = await _run_once(session, store, plan, target, point, len(values), ids,
                                      extra_env={"soak": True}, log=log, tag=f"soak {len(values) + 1}")
         values.append(metrics.get("output_tok_s", float("nan")))
-        if time.monotonic() - start >= plan.soak_min_s and is_steady(values, tolerance_pct=plan.soak_tolerance_pct):
+        if rule == "gpu_temperature":
+            reading = _gpu_temp_clock()
+            if reading:
+                gpu.append((time.monotonic() - start, *reading))
+            if gpu_settled(gpu, window_s=plan.soak_gpu_window_s):
+                steady = True
+                break
+        elif time.monotonic() - start >= plan.soak_min_s and is_steady(values, tolerance_pct=plan.soak_tolerance_pct):
             steady = True
             break
-    change = block_change_pct(values)
     elapsed = time.monotonic() - start
-    if steady:
-        log(f"steady after {len(values)} soak runs ({elapsed / 60:.1f} min): "
-            f"last 3 vs 3 before {change:+.1f}%. Measuring now.")
+    summary = {"soak": True, "soak_rule": rule, "soak_steady": steady, "soak_runs": len(values),
+               "soak_s": round(elapsed, 1)}
+    if rule == "gpu_temperature":
+        summary["soak_gpu"] = [[round(t, 1), temp, clock] for t, temp, clock in gpu]  # the warm-up curve
+        detail = f"GPU {gpu[0][1]:.0f}°C to {gpu[-1][1]:.0f}°C, clock {gpu[-1][2]:.0f} MHz"
     else:
-        log(f"WARNING: not steady after {elapsed / 60:.1f} min ({len(values)} soak runs, "
-            f"last change {change if change is None else f'{change:+.1f}%'}). Measuring anyway; "
-            f"results may still include warm-up drift.")
-    return {"soak": True, "soak_steady": steady, "soak_runs": len(values),
-            "soak_s": round(elapsed, 1), "soak_last_change_pct": change}
+        change = block_change_pct(values)
+        summary["soak_last_change_pct"] = change
+        detail = f"last 3 vs 3 before {change:+.1f}%" if change is not None else "too few runs to compare"
+    if steady:
+        log(f"steady after {len(values)} soak runs ({elapsed / 60:.1f} min): {detail}. Measuring now.")
+    else:
+        log(f"WARNING: not steady after {elapsed / 60:.1f} min ({len(values)} soak runs, {detail}). "
+            f"Measuring anyway; results may still include warm-up drift.")
+    return summary
+
+
+def _gpu_temp_clock() -> tuple[float, float] | None:
+    """(temperature °C, SM clock MHz) of the first GPU, or None without an NVIDIA GPU."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=temperature.gpu,clocks.sm", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+        temp, clock = (float(x) for x in out.splitlines()[0].split(","))
+        return temp, clock
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
 
 
 @contextlib.contextmanager

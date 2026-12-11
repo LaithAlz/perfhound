@@ -51,7 +51,7 @@ app = modal.App("perfhound-gpu-bench", image=image)
     timeout=20 * 60,  # hard cap: Modal kills it after this, so billing can't run away
     volumes={"/results": results, "/root/.cache/huggingface": hf_cache},
 )
-def bench(experiment: str, load: str, repeats: int, requests: int) -> list[str]:
+def bench(experiment: str, load: str, repeats: int, requests: int, soak: bool) -> list[str]:
     import asyncio
     import os
     import time
@@ -83,7 +83,7 @@ def bench(experiment: str, load: str, repeats: int, requests: int) -> list[str]:
             warmup=4,
             slo_ttft_ms=500,
             slo_tpot_ms=30,
-            soak=False,  # smoke test only; GPU warm-up by temperature and clocks comes next (D51)
+            soak=soak,  # warm up until the GPU temperature stops climbing (D51)
         )
         folder = f"/results/{experiment}"
         asyncio.run(execute(plan, store=FileStore(folder, after_save=results.commit)))
@@ -93,6 +93,6 @@ def bench(experiment: str, load: str, repeats: int, requests: int) -> list[str]:
 
 
 @app.local_entrypoint()
-def main(experiment: str, load: str = "1,4", repeats: int = 2, requests: int = 32):
-    files = bench.remote(experiment, load, repeats, requests)
+def main(experiment: str, load: str = "1,4", repeats: int = 2, requests: int = 32, soak: bool = True):
+    files = bench.remote(experiment, load, repeats, requests, soak)
     print(f"\n{len(files)} run files saved in Modal volume perfhound-results/{experiment}")
