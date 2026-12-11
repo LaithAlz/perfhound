@@ -50,7 +50,8 @@ class Plan:
     allow_low_power: bool = False  # skip the Low Power Mode check
     max_load: float | None = None  # busy threshold; default = number of performance cores
     soak: bool = False  # warm up with throwaway runs until steady before measuring
-    soak_max_s: float = 900.0  # give up waiting after this long (and say so)
+    soak_min_s: float = 600.0  # always warm up at least this long (see _soak)
+    soak_max_s: float = 1500.0  # give up waiting after this long (and say so)
     soak_tolerance_pct: float = 5.0  # see steady.py
 
 
@@ -245,6 +246,13 @@ async def _soak(session, conn, plan: Plan, target: _Target, machine_id: int, log
     Soak runs are stored under their own experiment, "<experiment>:soak", so they
     never mix into the results but the warm-up curve is kept for later study.
     Returns a summary that gets attached to every measured run's env.
+
+    Why a minimum time: in study 4 the rule alone said "steady" after 2.2 minutes,
+    before the chip had started to slow down at all; the slide then ran for another
+    15 minutes during measuring. "Not changing yet" looks the same as "done changing".
+    The steady check only starts counting once soak_min_s has passed. The real fix
+    is to watch the heat itself (temperature and clock speed), planned for the GPU,
+    where nvidia-smi reports both without admin rights.
     """
     from perfhound.steady import block_change_pct, is_steady
 
@@ -259,7 +267,7 @@ async def _soak(session, conn, plan: Plan, target: _Target, machine_id: int, log
         _, metrics = await _run_once(session, conn, plan, target, point, len(values), ids,
                                      extra_env={"soak": True}, log=log, tag=f"soak {len(values) + 1}")
         values.append(metrics.get("output_tok_s", float("nan")))
-        if is_steady(values, tolerance_pct=plan.soak_tolerance_pct):
+        if time.monotonic() - start >= plan.soak_min_s and is_steady(values, tolerance_pct=plan.soak_tolerance_pct):
             steady = True
             break
     change = block_change_pct(values)

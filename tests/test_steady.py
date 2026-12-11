@@ -51,7 +51,7 @@ def test_soak_runs_first_and_is_kept_apart(conn):
         url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
         try:
             plan = Plan(base_url=url, experiment="soak-test", load_points=(1, 2), repeats=2,
-                        requests=8, warmup=1, output_tokens=8, soak=True,
+                        requests=8, warmup=1, output_tokens=8, soak=True, soak_min_s=1.0,
                         allow_busy=True, allow_battery=True, allow_low_power=True)
             return await execute(plan, log=lambda *_: None)
         finally:
@@ -59,7 +59,8 @@ def test_soak_runs_first_and_is_kept_apart(conn):
 
     measured = asyncio.run(go())
     rows = conn.execute(
-        """SELECT e.name, r.env->>'soak', r.env->>'soak_steady', r.config->>'concurrency'
+        """SELECT e.name, r.env->>'soak', r.env->>'soak_steady', r.config->>'concurrency',
+                  (r.env->>'soak_s')::float
            FROM runs r JOIN experiments e ON e.id = r.experiment_id ORDER BY r.started_at"""
     ).fetchall()
     soak = [r for r in rows if r[0] == "soak-test:soak"]
@@ -69,3 +70,6 @@ def test_soak_runs_first_and_is_kept_apart(conn):
     assert all(float(r[3]) == 2 for r in soak)  # soaks at the heaviest load point
     assert all(r[1] == "true" and r[2] == "true" for r in real)  # each measured run says it was soaked
     assert rows[: len(soak)] == soak  # all soaking happens before any measuring
+    # The fake server is steady from the first run; the soak still lasts the minimum time,
+    # because "not changing yet" can't be told apart from "done changing" (study 4).
+    assert all(r[4] >= 1.0 for r in real)
