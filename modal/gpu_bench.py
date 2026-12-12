@@ -27,7 +27,11 @@ import subprocess
 
 import modal
 
-MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+# Llama 3.1 8B (D5): the classic benchmark reference, and big enough that the GPU,
+# not the host's CPU, does most of the work. 16 GB in 16-bit; the A10 has 24 GB.
+# Gated: needs Meta's license accepted on Hugging Face and the Modal secret
+# "huggingface-secret" holding HF_TOKEN (created in the Modal dashboard, never in code).
+MODEL = "meta-llama/Llama-3.1-8B-Instruct"
 VLLM_VERSION = "0.35.0"
 PORT = 8000
 
@@ -61,8 +65,9 @@ app = modal.App("perfhound-gpu-bench", image=image)
 
 @app.function(
     gpu="A10",
-    timeout=30 * 60,  # hard cap: Modal kills it after this, so billing can't run away
+    timeout=90 * 60,  # hard cap: Modal kills it after this, so billing can't run away
     volumes={"/results": results, "/root/.cache/huggingface": hf_cache},
+    secrets=[modal.Secret.from_name("huggingface-secret")],  # HF_TOKEN, to download the gated model
 )
 def bench(experiment: str, load: str, repeats: int, requests: int, soak: bool, kind: str) -> list[str]:
     import asyncio
@@ -75,7 +80,7 @@ def bench(experiment: str, load: str, repeats: int, requests: int, soak: bool, k
 
     server = subprocess.Popen(["vllm", "serve", MODEL, "--port", str(PORT), "--max-model-len", "4096"])
     try:
-        deadline = time.monotonic() + 10 * 60
+        deadline = time.monotonic() + 20 * 60  # first start downloads 16 GB of model
         while True:
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2)
@@ -98,7 +103,7 @@ def bench(experiment: str, load: str, repeats: int, requests: int, soak: bool, k
             slo_ttft_ms=500,
             slo_tpot_ms=30,
             soak=soak,  # warm up until the GPU temperature stops climbing (D51)
-            soak_max_s=10 * 60,  # must end well inside the function's 30-minute timeout
+            soak_max_s=10 * 60,  # must end well inside the function's 90-minute timeout
         )
         folder = f"/results/{experiment}"
         asyncio.run(execute(plan, store=FileStore(folder, after_save=results.commit)))
