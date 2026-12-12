@@ -10,6 +10,8 @@ Two different things, stored separately:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import platform
 import subprocess
@@ -38,13 +40,16 @@ def _int(value: str | None) -> int | None:
 def _nvidia_static() -> list[dict] | None:
     # uuid identifies the physical card. On Modal each run may land on a different GPU,
     # so two A10s are two different machines, and noise between them can be measured.
-    out = _run(["nvidia-smi", "--query-gpu=name,uuid,driver_version,memory.total", "--format=csv,noheader"])
+    # max_clock_mhz: two kinds of A10 host seen so far report 1695 and 1710.
+    out = _run(["nvidia-smi", "--query-gpu=name,uuid,driver_version,memory.total,clocks.max.sm",
+                "--format=csv,noheader,nounits"])
     if not out:
         return None
     gpus = []
     for line in out.splitlines():
-        name, gpu_uuid, driver, mem = (part.strip() for part in line.split(","))
-        gpus.append({"name": name, "uuid": gpu_uuid, "driver": driver, "memory_total": mem})
+        name, gpu_uuid, driver, mem, max_clock = (part.strip() for part in line.split(","))
+        gpus.append({"name": name, "uuid": gpu_uuid, "driver": driver, "memory_total_mib": mem,
+                     "max_clock_mhz": max_clock})
     return gpus
 
 
@@ -68,18 +73,55 @@ def machine_info() -> dict:
     elif info["os"] == "Linux":
         cpuinfo = Path("/proc/cpuinfo")
         if cpuinfo.exists():
+            # On Modal the sandbox (gVisor) hides the CPU's model name ("unknown"), but
+            # the maker, speed and feature list still show, so record those too.
+            fields: dict[str, str] = {}
             for line in cpuinfo.read_text().splitlines():
-                if line.startswith("model name"):
-                    info["cpu"] = line.split(":", 1)[1].strip()
-                    break
+                key, _, value = line.partition(":")
+                fields.setdefault(key.strip(), value.strip())
+            info["cpu"] = fields.get("model name")
+            info["cpu_vendor"] = fields.get("vendor_id")
+            mhz = fields.get("cpu MHz")
+            info["cpu_mhz"] = round(float(mhz)) if mhz else None
+            flags = fields.get("flags")
+            info["cpu_flags_hash"] = hashlib.sha256(flags.encode()).hexdigest()[:8] if flags else None
         meminfo = Path("/proc/meminfo")
         if meminfo.exists():
             kb = _int(meminfo.read_text().splitlines()[0].split()[1])  # "MemTotal: N kB"
             info["mem_bytes"] = kb * 1024 if kb else None
+    # Which cloud and region Modal placed us in (Modal runs on several clouds).
+    for key, env in (("cloud", "MODAL_CLOUD_PROVIDER"), ("region", "MODAL_REGION")):
+        if os.environ.get(env):
+            info[key] = os.environ[env]
     gpus = _nvidia_static()
     if gpus:
         info["gpus"] = gpus
+    if info["os"] == "Linux":
+        info["host_type"] = host_type(info)
     return info
+
+
+def host_type(info: dict) -> str:
+    """A short label for the KIND of host: runs with the same label are comparable.
+
+    Same GPU model on a different kind of host can differ by several percent: on
+    Modal, A10 hosts with 970 GB of memory ran about 3.5% faster than hosts with
+    176 to 357 GB. Built only from things that describe the kind of machine, not
+    this particular one: memory size varies within one kind (176, 180 and 357 GB
+    all ran at the same speed), and the GPU uuid names one physical card.
+    """
+    gpus = info.get("gpus") or [{}]
+    kind = {
+        "cloud": info.get("cloud"),
+        "region": info.get("region"),
+        "cpu_vendor": info.get("cpu_vendor"),
+        "cpu_mhz": info.get("cpu_mhz"),
+        "cpu_flags_hash": info.get("cpu_flags_hash"),
+        "logical_cpus": info.get("logical_cpus"),
+        "gpu": gpus[0].get("name"),
+        "gpu_max_clock_mhz": gpus[0].get("max_clock_mhz"),
+    }
+    return hashlib.sha256(json.dumps(kind, sort_keys=True).encode()).hexdigest()[:10]
 
 
 def _harness_version() -> dict:

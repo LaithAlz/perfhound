@@ -1,8 +1,21 @@
 """Run perfhound against vLLM on a Modal GPU. Results land in Modal storage, then `perfhound pull`.
 
+Short test, laptop stays connected (it waits and prints the result):
     MODAL_PROFILE=allaithalzoubi2 uv run --with modal modal run modal/gpu_bench.py --experiment gpu-smoke-1
-    MODAL_PROFILE=allaithalzoubi2 uv run --with modal modal volume get perfhound-results gpu-smoke-1 data/modal
-    uv run perfhound pull data/modal/gpu-smoke-1
+
+Real study, laptop may disconnect (deploy once per code change, then launch and walk away):
+    MODAL_PROFILE=allaithalzoubi2 uv run --with modal modal deploy modal/gpu_bench.py
+    MODAL_PROFILE=allaithalzoubi2 uv run --with modal python modal/gpu_bench.py launch aa-a10-v2 --cards 3 ...
+
+Then collect:
+    MODAL_PROFILE=allaithalzoubi2 uv run --with modal modal volume get perfhound-results <name> data/modal
+    uv run perfhound pull data/modal
+
+Why deploy: `modal run --detach` did NOT keep a 3-card study alive when the laptop lost
+its connection (aa-a10-v1 died after 3 minutes). With --detach, Modal keeps only the last
+function call alive once the laptop is gone. A deployed app lives on Modal independently
+of the laptop; calls spawned against it run to the end (or the timeout) no matter what.
+An idle deployed app costs nothing: it has no containers until called.
 
 perfhound runs in the same container as vLLM and talks to it over localhost, so no
 internet delay ends up in the timings. Each run is written to the results volume and
@@ -48,10 +61,10 @@ app = modal.App("perfhound-gpu-bench", image=image)
 
 @app.function(
     gpu="A10",
-    timeout=20 * 60,  # hard cap: Modal kills it after this, so billing can't run away
+    timeout=30 * 60,  # hard cap: Modal kills it after this, so billing can't run away
     volumes={"/results": results, "/root/.cache/huggingface": hf_cache},
 )
-def bench(experiment: str, load: str, repeats: int, requests: int, soak: bool) -> list[str]:
+def bench(experiment: str, load: str, repeats: int, requests: int, soak: bool, kind: str) -> list[str]:
     import asyncio
     import os
     import time
@@ -76,6 +89,7 @@ def bench(experiment: str, load: str, repeats: int, requests: int, soak: bool) -
         plan = Plan(
             base_url=f"http://127.0.0.1:{PORT}",
             experiment=experiment,
+            kind=kind,
             subject=f"vllm@{VLLM_VERSION}",  # vLLM's /version doesn't say "vllm", so name it here
             load_points=tuple(float(x) for x in load.split(",")),
             repeats=repeats,
@@ -84,6 +98,7 @@ def bench(experiment: str, load: str, repeats: int, requests: int, soak: bool) -
             slo_ttft_ms=500,
             slo_tpot_ms=30,
             soak=soak,  # warm up until the GPU temperature stops climbing (D51)
+            soak_max_s=10 * 60,  # must end well inside the function's 30-minute timeout
         )
         folder = f"/results/{experiment}"
         asyncio.run(execute(plan, store=FileStore(folder, after_save=results.commit)))
@@ -93,6 +108,42 @@ def bench(experiment: str, load: str, repeats: int, requests: int, soak: bool) -
 
 
 @app.local_entrypoint()
-def main(experiment: str, load: str = "1,4", repeats: int = 2, requests: int = 32, soak: bool = True):
-    files = bench.remote(experiment, load, repeats, requests, soak)
-    print(f"\n{len(files)} run files saved in Modal volume perfhound-results/{experiment}")
+def main(experiment: str, load: str = "1,4", repeats: int = 2, requests: int = 32, soak: bool = True,
+         kind: str = "sweep", cards: int = 1):
+    # cards > 1: the same study in that many containers at once, each on its own GPU,
+    # to measure how much two "identical" A10s differ. Each gets its own experiment name,
+    # so the noise report works per card and `perfhound compare` works card vs card.
+    names = [experiment] if cards == 1 else [f"{experiment}-card{i + 1}" for i in range(cards)]
+    args = [(name, load, repeats, requests, soak, kind) for name in names]
+    for name, files in zip(names, bench.starmap(args)):
+        print(f"{len(files)} run files saved in Modal volume perfhound-results/{name}")
+
+
+def _launch(argv: list[str]) -> None:
+    """Spawn study calls on the DEPLOYED app and return immediately (laptop can disconnect)."""
+    import argparse
+
+    p = argparse.ArgumentParser(prog="gpu_bench.py launch")
+    p.add_argument("experiment")
+    p.add_argument("--cards", type=int, default=1)
+    p.add_argument("--load", default="1,4")
+    p.add_argument("--repeats", type=int, default=20)
+    p.add_argument("--requests", type=int, default=32)
+    p.add_argument("--kind", default="noise")
+    p.add_argument("--no-soak", action="store_true")
+    a = p.parse_args(argv)
+    deployed = modal.Function.from_name("perfhound-gpu-bench", "bench")
+    names = [a.experiment] if a.cards == 1 else [f"{a.experiment}-card{i + 1}" for i in range(a.cards)]
+    for name in names:
+        call = deployed.spawn(name, a.load, a.repeats, a.requests, not a.no_soak, a.kind)
+        print(f"started {name}: call {call.object_id}")
+    print("Safe to close the laptop. Results appear in volume perfhound-results as each run ends.")
+
+
+if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1:2] == ["launch"]:
+        _launch(sys.argv[2:])
+    else:
+        print(__doc__)
