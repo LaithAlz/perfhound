@@ -34,6 +34,7 @@ import modal
 MODEL = "meta-llama/Llama-3.1-8B-Instruct"
 VLLM_VERSION = "0.35.0"
 PORT = 8000
+AIPERF_VERSION = "0.14.0"
 
 
 def _git(*args: str) -> str:
@@ -51,6 +52,9 @@ image = (
     # vLLM pinned: the version being measured must never change by accident.
     # 0.35.0 is what an unpinned install picked on 2026-12-11.
     .pip_install(f"vllm=={VLLM_VERSION}", "aiohttp>=3.10", "numpy>=2.0", "psycopg[binary]>=3.2")
+    # NVIDIA's AIPerf, only for cross-checking perfhound (D3). Its own virtualenv, so its
+    # libraries can't clash with vLLM's. Pinned like everything else we measure with.
+    .run_commands(f"python -m venv /opt/aiperf && /opt/aiperf/bin/pip install aiperf=={AIPERF_VERSION}")
     # Which perfhound code produced these runs (there's no git checkout in the container).
     .env({"PERFHOUND_GIT_SHA": _git("rev-parse", "--short", "HEAD"),
           "PERFHOUND_GIT_DIRTY": "1" if _git("status", "--porcelain") else "0"})
@@ -75,39 +79,129 @@ def bench(experiment: str, load: str, repeats: int, requests: int, soak: bool, k
     import time
     import urllib.request
 
-    from perfhound.bench import Plan, execute
+    from perfhound.bench import execute
     from perfhound.store import FileStore
 
-    server = subprocess.Popen(["vllm", "serve", MODEL, "--port", str(PORT), "--max-model-len", "4096"])
+    server = _start_vllm()
     try:
-        deadline = time.monotonic() + 20 * 60  # first start downloads 16 GB of model
-        while True:
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2)
-                break
-            except OSError:
-                if server.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError("vLLM did not start")
-                time.sleep(2)
-        hf_cache.commit()
-
-        plan = Plan(
-            base_url=f"http://127.0.0.1:{PORT}",
-            experiment=experiment,
-            kind=kind,
-            subject=f"vllm@{VLLM_VERSION}",  # vLLM's /version doesn't say "vllm", so name it here
-            load_points=tuple(float(x) for x in load.split(",")),
-            repeats=repeats,
-            requests=requests,
-            warmup=4,
-            slo_ttft_ms=500,
-            slo_tpot_ms=30,
-            soak=soak,  # warm up until the GPU temperature stops climbing (D51)
-            soak_max_s=10 * 60,  # must end well inside the function's 90-minute timeout
-        )
+        plan = _plan(experiment, kind, tuple(float(x) for x in load.split(",")), repeats, requests, soak)
         folder = f"/results/{experiment}"
         asyncio.run(execute(plan, store=FileStore(folder, after_save=results.commit)))
         return sorted(os.listdir(folder))
+    finally:
+        server.terminate()
+
+
+def _start_vllm() -> subprocess.Popen:
+    import time
+    import urllib.request
+
+    server = subprocess.Popen(["vllm", "serve", MODEL, "--port", str(PORT), "--max-model-len", "4096"])
+    deadline = time.monotonic() + 20 * 60  # first start downloads 16 GB of model
+    while True:
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2)
+            break
+        except OSError:
+            if server.poll() is not None or time.monotonic() > deadline:
+                server.terminate()
+                raise RuntimeError("vLLM did not start")
+            time.sleep(2)
+    hf_cache.commit()
+    return server
+
+
+def _plan(experiment, kind, load_points, repeats, requests, soak):
+    from perfhound.bench import Plan
+
+    return Plan(
+        base_url=f"http://127.0.0.1:{PORT}",
+        experiment=experiment,
+        kind=kind,
+        subject=f"vllm@{VLLM_VERSION}",  # vLLM's /version doesn't say "vllm", so name it here
+        load_points=load_points,
+        repeats=repeats,
+        requests=requests,
+        warmup=4,
+        slo_ttft_ms=500,
+        slo_tpot_ms=30,
+        soak=soak,  # warm up until the GPU temperature stops climbing (D51)
+        soak_max_s=10 * 60,  # must end well inside the function's 90-minute timeout
+    )
+
+
+@app.function(
+    gpu="A10",
+    timeout=60 * 60,
+    volumes={"/results": results, "/root/.cache/huggingface": hf_cache},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+)
+def crosscheck(experiment: str, rounds: int = 3, requests: int = 32) -> list[str]:
+    """Is perfhound measuring correctly? Compare it with NVIDIA's AIPerf (D3).
+
+    Same container, same vLLM, same card, and the same prompts: AIPerf reads the exact
+    prompts perfhound's generator makes (same body text; a fresh unique start per run,
+    as perfhound does, so no run can hit the cache), in order, each used once. Same
+    request settings too: 128 output tokens with ignore_eos, temperature 0.
+
+    After warming up, the tools take turns: each round, at 1 and at 4 users, a coin flip
+    decides which goes first (so neither always gets the earlier, cooler slot).
+
+    v1 (crosscheck-llama-v1) let AIPerf make its own prompts: they came out 34 tokens
+    longer, 4 were reused (cache hits) and no temperature was sent, so time to first
+    token could not be compared. That is why the prompts are shared now.
+
+    perfhound runs go to /results/<experiment> as usual; AIPerf's exports and the prompt
+    file it used go to /results/<experiment>-aiperf/r<round>-c<users>/.
+    """
+    import asyncio
+    import json
+    import os
+    import random
+    import secrets
+
+    from perfhound.bench import execute
+    from perfhound.harness.prompts import make_prompts
+
+    from perfhound.store import FileStore
+
+    server = _start_vllm()
+    try:
+        store = FileStore(f"/results/{experiment}", after_save=results.commit)
+        # Warm up (temperature rule) with perfhound's own soak.
+        asyncio.run(execute(_plan(experiment, "crosscheck", (4.0,), 0, requests, True), store=store))
+
+        coin = random.Random(0)
+        for rnd in range(1, rounds + 1):
+            for users in (1, 4):
+                order = ["perfhound", "aiperf"] if coin.random() < 0.5 else ["aiperf", "perfhound"]
+                for tool in order:
+                    print(f"round {rnd}, {users} users: {tool}")
+                    plan = _plan(experiment, "crosscheck", (float(users),), 1, requests, False)
+                    if tool == "perfhound":
+                        asyncio.run(execute(plan, store=store))
+                        continue
+                    out = f"/results/{experiment}-aiperf/r{rnd}-c{users}"
+                    os.makedirs(out, exist_ok=True)
+                    prompts = make_prompts(plan.warmup + plan.requests, plan.input_words,
+                                           seed=plan.seed, nonce_seed=secrets.randbits(64))
+                    prompt_file = f"{out}/prompts.jsonl"
+                    with open(prompt_file, "w") as f:
+                        f.writelines(json.dumps({"text": p}) + "\n" for p in prompts)
+                    subprocess.run([
+                        "/opt/aiperf/bin/aiperf", "profile",
+                        "--model", MODEL, "--tokenizer", MODEL,
+                        "--url", f"http://127.0.0.1:{PORT}", "--endpoint-type", "chat", "--streaming",
+                        "--concurrency", str(users),
+                        "--request-count", str(plan.requests), "--warmup-request-count", str(plan.warmup),
+                        "--input-file", prompt_file, "--custom-dataset-type", "single_turn",
+                        "--dataset-sampling-strategy", "sequential",  # in order, each prompt once
+                        "--osl", str(plan.output_tokens), "--osl-stddev", "0",
+                        "--extra-inputs", "ignore_eos:true", "temperature:0",
+                        "--artifact-dir", out,
+                    ], check=True)
+                    results.commit()
+        return sorted(os.listdir(f"/results/{experiment}-aiperf"))
     finally:
         server.terminate()
 
@@ -136,7 +230,12 @@ def _launch(argv: list[str]) -> None:
     p.add_argument("--requests", type=int, default=32)
     p.add_argument("--kind", default="noise")
     p.add_argument("--no-soak", action="store_true")
+    p.add_argument("--crosscheck", action="store_true", help="perfhound vs AIPerf on one card instead")
     a = p.parse_args(argv)
+    if a.crosscheck:
+        call = modal.Function.from_name("perfhound-gpu-bench", "crosscheck").spawn(a.experiment, 3, a.requests)
+        print(f"started crosscheck {a.experiment}: call {call.object_id}")
+        return
     deployed = modal.Function.from_name("perfhound-gpu-bench", "bench")
     names = [a.experiment] if a.cards == 1 else [f"{a.experiment}-card{i + 1}" for i in range(a.cards)]
     for name in names:

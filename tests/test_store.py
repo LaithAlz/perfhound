@@ -101,3 +101,9 @@ def test_files_from_a_newer_perfhound_are_refused(tmp_path, conn):
     path.write_text(json.dumps(doc))
     with pytest.raises(ValueError, match="file format 99"):
         pull(tmp_path, conn)
+
+
+def test_other_json_files_are_ignored(tmp_path, conn):
+    (tmp_path / "profile_export_aiperf.json").write_text('{"request_latency": {"unit": "ms"}}')
+    (tmp_path / "list.json").write_text("[1, 2]")
+    assert pull(tmp_path, conn) == (0, 0)

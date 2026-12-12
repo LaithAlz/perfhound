@@ -113,6 +113,8 @@ def pull(directory: str | Path, conn) -> tuple[int, int]:
     store = PostgresStore(conn)
     for path in files:
         doc = json.loads(path.read_text())
+        if not (isinstance(doc, dict) and "remote_id" in doc and "run" in doc):
+            continue  # not a perfhound run file (e.g. AIPerf's exports sitting nearby)
         if doc.get("format", 1) > FORMAT:
             raise ValueError(f"{path} uses file format {doc['format']}; this perfhound reads up to "
                              f"{FORMAT}. Update perfhound before pulling.")
