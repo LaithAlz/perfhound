@@ -15,3 +15,7 @@ def test_different_cloud_or_gpu_clock_is_a_different_kind():
     assert host_type(FAST | {"cloud": "CLOUD_PROVIDER_OCI"}) != host_type(FAST)
     slower = FAST | {"gpus": [{"name": "NVIDIA A10", "uuid": "GPU-1", "max_clock_mhz": "1710"}]}
     assert host_type(slower) != host_type(FAST)
+
+
+def test_tiny_cpu_speed_differences_are_the_same_kind():
+    assert host_type(FAST | {"cpu_mhz": 3299}) == host_type(FAST | {"cpu_mhz": 3300})

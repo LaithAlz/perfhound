@@ -115,7 +115,9 @@ def host_type(info: dict) -> str:
         "cloud": info.get("cloud"),
         "region": info.get("region"),
         "cpu_vendor": info.get("cpu_vendor"),
-        "cpu_mhz": info.get("cpu_mhz"),
+        # Rounded to 100 MHz: the sandbox reports e.g. 3299 on one host and 3300 on an
+        # identical one (aa-a10-llama-v1), which must not count as a different kind.
+        "cpu_mhz": round(info["cpu_mhz"], -2) if info.get("cpu_mhz") else None,
         "cpu_flags_hash": info.get("cpu_flags_hash"),
         "logical_cpus": info.get("logical_cpus"),
         "gpu": gpus[0].get("name"),
