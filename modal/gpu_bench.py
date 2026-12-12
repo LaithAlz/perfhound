@@ -20,10 +20,12 @@ An idle deployed app costs nothing: it has no containers until called.
 perfhound runs in the same container as vLLM and talks to it over localhost, so no
 internet delay ends up in the timings. Each run is written to the results volume and
 committed the moment it ends (D54), so nothing is lost if the laptop disconnects.
-For long studies, add --detach after `modal run` so closing the laptop doesn't stop it.
 """
 
+import os
+import signal
 import subprocess
+import time
 
 import modal
 
@@ -61,6 +63,23 @@ image = (
     .add_local_python_source("perfhound")
 )
 
+# A/B between vLLM versions on ONE card (D60): every version gets its own environment
+# in /opt/vllm-<version>, so their libraries can't clash, and the A/B function starts
+# and stops them in turn on the same GPU. Add a version here, then redeploy.
+AB_VERSIONS = ("0.35.0",)
+
+ab_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install("uv", "aiohttp>=3.10", "numpy>=2.0", "psycopg[binary]>=3.2")
+    .run_commands(*[
+        f"uv venv --python 3.12 /opt/vllm-{v} && uv pip install --python /opt/vllm-{v}/bin/python vllm=={v}"
+        for v in AB_VERSIONS
+    ])
+    .env({"PERFHOUND_GIT_SHA": _git("rev-parse", "--short", "HEAD"),
+          "PERFHOUND_GIT_DIRTY": "1" if _git("status", "--porcelain") else "0"})
+    .add_local_python_source("perfhound")
+)
+
 results = modal.Volume.from_name("perfhound-results", create_if_missing=True)
 hf_cache = modal.Volume.from_name("perfhound-hf-cache", create_if_missing=True)  # download the model once
 
@@ -92,11 +111,13 @@ def bench(experiment: str, load: str, repeats: int, requests: int, soak: bool, k
         server.terminate()
 
 
-def _start_vllm() -> subprocess.Popen:
-    import time
+def _start_vllm(vllm_bin: str = "vllm") -> subprocess.Popen:
     import urllib.request
 
-    server = subprocess.Popen(["vllm", "serve", MODEL, "--port", str(PORT), "--max-model-len", "4096"])
+    # start_new_session: the server and the helper processes it starts form their own
+    # group, so _stop_vllm can stop all of them at once.
+    server = subprocess.Popen([vllm_bin, "serve", MODEL, "--port", str(PORT), "--max-model-len", "4096"],
+                              start_new_session=True)
     deadline = time.monotonic() + 20 * 60  # first start downloads 16 GB of model
     while True:
         try:
@@ -109,6 +130,35 @@ def _start_vllm() -> subprocess.Popen:
             time.sleep(2)
     hf_cache.commit()
     return server
+
+
+def _gpu_memory_used_mib() -> float:
+    out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True, check=True).stdout
+    return float(out.split()[0])
+
+
+def _stop_vllm(server: subprocess.Popen, empty_mib: float = 1024, timeout_s: float = 120) -> float:
+    """Stop the server and wait until the GPU's memory is actually free. Returns seconds taken.
+
+    vLLM runs helper processes. If one outlived the server it would keep ~20 GB of GPU
+    memory, and the next version would fail to load (or, worse, load with less memory
+    and run slower). So: stop the whole process group, then check the memory itself.
+    """
+    start = time.monotonic()
+    try:
+        os.killpg(server.pid, signal.SIGTERM)
+        server.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        os.killpg(server.pid, signal.SIGKILL)
+        server.wait()
+    except ProcessLookupError:
+        pass  # already gone
+    while _gpu_memory_used_mib() > empty_mib:
+        if time.monotonic() - start > timeout_s:
+            raise RuntimeError(f"GPU memory still {_gpu_memory_used_mib():.0f} MiB after stopping vLLM")
+        time.sleep(1)
+    return time.monotonic() - start
 
 
 def _plan(experiment, kind, load_points, repeats, requests, soak):
@@ -204,6 +254,42 @@ def crosscheck(experiment: str, rounds: int = 3, requests: int = 32) -> list[str
         return sorted(os.listdir(f"/results/{experiment}-aiperf"))
     finally:
         server.terminate()
+
+
+@app.function(
+    image=ab_image,
+    gpu="A10",
+    timeout=30 * 60,
+    volumes={"/root/.cache/huggingface": hf_cache},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+)
+def swap_smoke(version: str = AB_VERSIONS[0], cycles: int = 3) -> list[dict]:
+    """Chunk 1 check: can we start and stop a vLLM version repeatedly on one card?
+
+    Each cycle: start, time how long it takes to be ready, note GPU memory in use,
+    stop, time how long until the memory is free. The GPU's serial number is read
+    each cycle to show it never changes inside one call. Temperature is read before
+    loading and once ready, to see how much the card cools during a swap.
+    """
+    from perfhound.bench import _gpu_temp_clock
+
+    out = []
+    for cycle in range(1, cycles + 1):
+        uuid = subprocess.run(["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"],
+                              capture_output=True, text=True).stdout.strip()
+        temp_before = _gpu_temp_clock()
+        t0 = time.monotonic()
+        server = _start_vllm(f"/opt/vllm-{version}/bin/vllm")
+        ready_s = time.monotonic() - t0
+        temp_ready = _gpu_temp_clock()
+        loaded_mib = _gpu_memory_used_mib()
+        freed_s = _stop_vllm(server)
+        row = {"cycle": cycle, "gpu": uuid[-12:], "ready_s": round(ready_s, 1), "loaded_mib": loaded_mib,
+               "freed_s": round(freed_s, 1), "after_mib": _gpu_memory_used_mib(),
+               "temp_before_c": temp_before and temp_before[0], "temp_ready_c": temp_ready and temp_ready[0]}
+        print(row)
+        out.append(row)
+    return out
 
 
 @app.local_entrypoint()

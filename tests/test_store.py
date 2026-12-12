@@ -107,3 +107,21 @@ def test_other_json_files_are_ignored(tmp_path, conn):
     (tmp_path / "profile_export_aiperf.json").write_text('{"request_latency": {"unit": "ms"}}')
     (tmp_path / "list.json").write_text("[1, 2]")
     assert pull(tmp_path, conn) == (0, 0)
+
+
+def test_each_run_records_gpu_temperature_when_there_is_a_gpu(tmp_path, monkeypatch):
+    from perfhound import bench
+
+    readings = iter([(40.0, 1700.0), (44.0, 1695.0)] * 10)
+    monkeypatch.setattr(bench, "_gpu_temp_clock", lambda: next(readings))
+    monkeypatch.setattr(bench, "ensure_quiet", lambda *a, **k: None)
+    _run_to_files(tmp_path)
+    env = json.loads(sorted(tmp_path.glob("*.json"))[0].read_text())["run"]["env"]
+    assert env["gpu_start"] == {"temp_c": 40.0, "clock_mhz": 1700.0}
+    assert env["gpu_end"] == {"temp_c": 44.0, "clock_mhz": 1695.0}
+
+
+def test_no_gpu_means_no_gpu_fields(tmp_path):
+    _run_to_files(tmp_path)  # the Mac: nvidia-smi doesn't exist
+    env = json.loads(sorted(tmp_path.glob("*.json"))[0].read_text())["run"]["env"]
+    assert "gpu_start" not in env

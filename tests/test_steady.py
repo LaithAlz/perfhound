@@ -108,9 +108,13 @@ def test_gpu_soak_waits_for_the_temperature(conn, monkeypatch):
     from perfhound.bench import Plan, execute
     from perfhound.mockserver import build_app
 
-    # A fake GPU: heats 5°C per reading for 6 readings, then holds at 70°C.
-    temps = iter([40, 45, 50, 55, 60, 65] + [70] * 1000)
-    monkeypatch.setattr(bench, "_gpu_temp_clock", lambda: (float(next(temps)), 1695.0))
+    # A fake GPU that heats with time, like a real one: 40°C at the start, +50°C per
+    # second, holding at 70°C from 0.6 s on. (Time, not readings: every run also reads
+    # the temperature, so a reading-based fake would heat faster the more it's read.)
+    import time
+    t0 = time.monotonic()
+    monkeypatch.setattr(bench, "_gpu_temp_clock",
+                        lambda: (min(70.0, 40.0 + 50.0 * (time.monotonic() - t0)), 1695.0))
     monkeypatch.setattr(bench, "ensure_quiet", lambda *a, **k: None)
 
     async def go():
@@ -131,6 +135,6 @@ def test_gpu_soak_waits_for_the_temperature(conn, monkeypatch):
         "SELECT r.env FROM runs r JOIN experiments e ON e.id = r.experiment_id WHERE e.name = 'gpu-soak-test'"
     ).fetchone()[0]
     assert env["soak_rule"] == "gpu_temperature" and env["soak_steady"]
-    assert env["soak_runs"] > 5  # never stopped while it was still heating
+    assert env["soak_s"] >= 0.6  # never stopped while it was still heating
     curve = env["soak_gpu"]
-    assert curve[0][1] == 40 and curve[-1][1] == 70  # the warm-up curve is kept with every run
+    assert curve[0][1] < 45 and curve[-1][1] == 70  # the warm-up curve is kept with every run

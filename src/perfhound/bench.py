@@ -238,6 +238,9 @@ async def _run_once(
         seed=plan.seed,
         nonce_seed=secrets.randbits(64),  # fresh per run: no cross-run cache hits
     )
+    # GPU temperature and clock around every run (D60): when A and B take turns on one
+    # card, this shows whether one side ran hotter (e.g. heat left over from the other).
+    gpu_start = _gpu_temp_clock()
     started = datetime.now(timezone.utc)
     if plan.mode == "closed":
         phase = await run_closed(
@@ -250,6 +253,10 @@ async def _run_once(
             rate_per_s=float(point), warmup=plan.warmup, seed=plan.seed + repeat,
         )
     finished = datetime.now(timezone.utc)
+    gpu_end = _gpu_temp_clock()
+    if gpu_start and gpu_end:
+        env["gpu_start"] = {"temp_c": gpu_start[0], "clock_mhz": gpu_start[1]}
+        env["gpu_end"] = {"temp_c": gpu_end[0], "clock_mhz": gpu_end[1]}
     metrics = summarize(
         phase.results, phase.wall_s, plan.slo_ttft_ms, plan.slo_tpot_ms,
         requested_tokens=plan.output_tokens,
