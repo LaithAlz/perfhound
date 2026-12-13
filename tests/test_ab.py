@@ -95,3 +95,81 @@ def test_run_until_clear_stops_early_on_an_obvious_change(conn):
     # is correct behaviour. Either way, far fewer than 24 rounds.
     assert decision.rounds in (3, 6)
     assert len(arms["A"]) == len(arms["B"]) == decision.rounds
+
+
+# ---------------------------------------------------------------- taking turns (D60)
+
+def _run_turns(a_ms, b_ms, a_subject=None, b_subject=None, rounds=ROUNDS, experiment="ab-turns-test"):
+    """A/B in taking-turns mode. Both fake servers run, but switch() decides which one
+    is "loaded", and records every call so the tests can check when switching happened."""
+    from perfhound.mockserver import build_app
+
+    calls = []
+
+    async def go():
+        a_runner, a_url = await _start(build_app(*a_ms, jitter_pct=10))
+        b_runner, b_url = await _start(build_app(*b_ms, jitter_pct=10))
+        urls = {"A": a_url, "B": b_url}
+
+        def switch(arm):
+            calls.append(arm)
+            return urls[arm]
+
+        try:
+            plan = Plan(
+                base_url=a_url, experiment=experiment, load_points=(1, 4), repeats=rounds,
+                requests=16, warmup=2, output_tokens=16, seed=3, allow_busy=True, allow_battery=True, allow_low_power=True,
+            )
+            return await execute_ab(plan, None, a_subject, b_subject, log=lambda *_: None, switch=switch)
+        finally:
+            await a_runner.cleanup()
+            await b_runner.cleanup()
+
+    return asyncio.run(go()), calls
+
+
+def test_turns_catch_a_known_slowdown(conn):
+    results, _ = _run_turns((20, 4), (23, 4.6))
+    for point in (1.0, 4.0):
+        arms = results[point]
+        assert len(arms["A"]) == len(arms["B"]) == ROUNDS
+        c = dict(compare_runs(arms["A"], arms["B"]))["tpot_p50_ms"]
+        assert verdict("tpot_p50_ms", c) == "REAL: worse", (point, c)
+
+
+def test_turns_reload_before_every_block_even_the_same_arm_twice(conn):
+    _, calls = _run_turns((20, 4), (20, 4))
+    assert len(calls) == 2 * ROUNDS  # one switch per block, never skipped
+    rounds = [calls[i:i + 2] for i in range(0, len(calls), 2)]
+    assert all(sorted(r) == ["A", "B"] for r in rounds)  # each round runs both, once
+    # With seed 3 the coin does put the same arm at the end of one round and the start
+    # of the next at least once, so the "always reload" case really is exercised.
+    assert any(rounds[i][1] == rounds[i + 1][0] for i in range(len(rounds) - 1))
+    # Coin-flipped, not alternating by rule.
+    assert len({tuple(r) for r in rounds}) == 2
+
+
+def test_turns_record_round_and_reload_time(conn):
+    _run_turns((20, 4), (20, 4), rounds=2, experiment="ab-turns-env")
+    envs = [r[0] for r in conn.execute(
+        "SELECT r.env FROM runs r JOIN experiments e ON e.id = r.experiment_id "
+        "WHERE e.name = 'ab-turns-env' ORDER BY r.started_at").fetchall()]
+    assert len(envs) == 2 * 2 * 2  # rounds x arms x load points
+    assert {e["ab_round"] for e in envs} == {0, 1}
+    assert all("ab_reload_s" in e and e["ab_arm"] in ("A", "B") for e in envs)
+
+
+def test_turns_same_version_on_both_sides_is_labelled_apart(conn):
+    _run_turns((20, 4), (20, 4), "vllm@0.35.0", "vllm@0.35.0", rounds=1, experiment="ab-turns-aa")
+    subjects = {r[0] for r in conn.execute(
+        "SELECT r.subject FROM runs r JOIN experiments e ON e.id = r.experiment_id WHERE e.name = 'ab-turns-aa'")}
+    assert subjects == {"vllm@0.35.0 [A]", "vllm@0.35.0 [B]"}
+
+
+def test_ab_needs_exactly_one_of_b_url_or_switch():
+    import pytest
+
+    plan = Plan(base_url="http://x", experiment="x", allow_busy=True, allow_battery=True, allow_low_power=True)
+    for b_url, switch in ((None, None), ("http://y", lambda arm: "http://y")):
+        with pytest.raises(ValueError, match="b_url"):
+            asyncio.run(execute_ab(plan, b_url, switch=switch))

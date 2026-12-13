@@ -403,14 +403,18 @@ async def execute(plan: Plan, log=print, store=None) -> list[int]:
 
 async def execute_ab(
     plan: Plan,
-    b_url: str,
+    b_url: str | None,
     a_subject: str | None = None,
     b_subject: str | None = None,
     log=print,
     after_round=None,
     store=None,
+    switch=None,
 ) -> dict[float, dict[str, list[dict]]]:
     """Measure two servers, A (plan.base_url) and B (b_url), taking turns.
+
+    Or, with switch instead of b_url, two servers that can't run at once (two vLLM
+    versions on one GPU, D60): see _execute_ab_turns.
 
     Each round, at each load point, a coin flip decides whether A or B goes first.
     If the machine drifts (heats up, a background job starts), neither side
@@ -422,7 +426,11 @@ async def execute_ab(
 
     Returns {load point: {"A": [metrics per run], "B": [...]}} for comparing.
     """
+    if (b_url is None) == (switch is None):
+        raise ValueError("give b_url (two servers running at once) or switch (taking turns), not both")
     ensure_quiet(plan, machine_info())
+    if switch is not None:
+        return await _execute_ab_turns(plan, switch, a_subject, b_subject, log, after_round, store)
     out: dict[float, dict[str, list[dict]]] = {p: {"A": [], "B": []} for p in plan.load_points}
     async with make_session() as session:
         targets = {
@@ -451,6 +459,58 @@ async def execute_ab(
                         out[point][arm].append(metrics)
                 if after_round is not None and after_round(out):
                     break
+    return out
+
+
+async def _execute_ab_turns(plan: Plan, switch, a_subject, b_subject, log, after_round, store):
+    """A/B where only one server can run at a time (D60).
+
+    switch(arm) stops whatever server is running, starts arm "A" or "B", and returns
+    its URL once it's ready. It blocks (loading a model takes about a minute), so it
+    runs in a thread.
+
+    Each round a coin flip picks the order, then each arm in turn: switch to it, run
+    every load point (shuffled), and on to the other. The switch happens before EVERY
+    block, even when the same arm ends one round and starts the next: that way every
+    block starts from the same state (fresh load, same short cool-down), whatever the
+    coin says.
+    """
+    out: dict[float, dict[str, list[dict]]] = {p: {"A": [], "B": []} for p in plan.load_points}
+    subjects = {"A": a_subject, "B": b_subject}
+    if a_subject is not None and a_subject == b_subject:
+        # A/A: the same version on both sides. Label them apart.
+        subjects = {arm: f"{a_subject} [{arm}]" for arm in subjects}
+    with _default_store(store) as store:
+        ids = (store.machine(machine_info()), store.experiment(plan.experiment, "ab"))
+        soak_env: dict = {}
+        if plan.soak:
+            # Warm the card up once, at the start. The heat belongs to the card, not a version.
+            url = await asyncio.to_thread(switch, "A")
+            async with make_session() as session:
+                target = await _target(session, url, plan, subjects["A"])
+                soak_env = await _soak(session, store, plan, target, ids[0], log)
+        coin = random.Random(plan.seed)
+        for repeat in range(plan.repeats):
+            order = ["A", "B"] if coin.random() < 0.5 else ["B", "A"]
+            for position, arm in enumerate(order):
+                t0 = time.monotonic()
+                url = await asyncio.to_thread(switch, arm)
+                reload_s = time.monotonic() - t0
+                # A fresh session per block: pooled connections to the stopped server are dead.
+                async with make_session() as session:
+                    target = await _target(session, url, plan, subjects[arm])
+                    points = list(plan.load_points)
+                    coin.shuffle(points)
+                    for point in points:
+                        _, metrics = await _run_once(
+                            session, store, plan, target, point, repeat, ids,
+                            extra_env=soak_env | {"ab_arm": arm, "ab_went_first": position == 0,
+                                                  "ab_round": repeat, "ab_reload_s": round(reload_s, 1)},
+                            log=log,
+                        )
+                        out[point][arm].append(metrics)
+            if after_round is not None and after_round(out):
+                break
     return out
 
 

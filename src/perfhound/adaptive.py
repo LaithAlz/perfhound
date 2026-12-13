@@ -52,7 +52,8 @@ def decide(a: list[float], b: list[float], checkpoints=CHECKPOINTS, confidence=C
 # ------------------------------------------------------------- the real runner
 
 async def run_until_clear(
-    plan, b_url: str, metric: str, a_subject=None, b_subject=None, checkpoints=CHECKPOINTS, log=print
+    plan, b_url: str | None, metric: str, a_subject=None, b_subject=None, checkpoints=CHECKPOINTS, log=print,
+    switch=None,
 ) -> tuple[Decision, dict[str, list[dict]]]:
     """A/B with taking turns (bench.execute_ab), peeking only at the checkpoints.
 
@@ -81,7 +82,7 @@ async def run_until_clear(
         decisions.append(d)
         return d.outcome != "CONTINUE"
 
-    out = await execute_ab(plan, b_url, a_subject, b_subject, log=log, after_round=after_round)
+    out = await execute_ab(plan, b_url, a_subject, b_subject, log=log, after_round=after_round, switch=switch)
     return decisions[-1], next(iter(out.values()))
 
 

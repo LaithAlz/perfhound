@@ -259,6 +259,50 @@ def crosscheck(experiment: str, rounds: int = 3, requests: int = 32) -> list[str
 @app.function(
     image=ab_image,
     gpu="A10",
+    timeout=2 * 60 * 60,  # 6 rounds of 1 and 4 users with reloads is about an hour
+    volumes={"/results": results, "/root/.cache/huggingface": hf_cache},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+)
+def ab(experiment: str, version_a: str, version_b: str, rounds: int, requests: int, load: str,
+       soak: bool) -> list[str]:
+    """Version A vs version B, taking turns on this one card (D60).
+
+    Everything in this call runs on the one GPU Modal attached to it. switch() stops
+    whichever version is running (waiting until the GPU's memory is really free) and
+    starts the other; perfhound calls it before every block of runs. A/A (the same
+    version twice) measures how much noise the taking-turns setup itself adds.
+    """
+    import asyncio
+
+    from perfhound.bench import execute_ab
+    from perfhound.store import FileStore
+
+    for v in (version_a, version_b):
+        if v not in AB_VERSIONS:
+            raise ValueError(f"vLLM {v} isn't in this image; add it to AB_VERSIONS and redeploy")
+    versions = {"A": version_a, "B": version_b}
+    running: list[subprocess.Popen] = []
+
+    def switch(arm: str) -> str:
+        if running:
+            _stop_vllm(running.pop())
+        running.append(_start_vllm(f"/opt/vllm-{versions[arm]}/bin/vllm"))
+        return f"http://127.0.0.1:{PORT}"
+
+    plan = _plan(experiment, "ab", tuple(float(x) for x in load.split(",")), rounds, requests, soak)
+    folder = f"/results/{experiment}"
+    try:
+        asyncio.run(execute_ab(plan, None, f"vllm@{version_a}", f"vllm@{version_b}",
+                               store=FileStore(folder, after_save=results.commit), switch=switch))
+    finally:
+        if running:
+            _stop_vllm(running.pop())
+    return sorted(os.listdir(folder))
+
+
+@app.function(
+    image=ab_image,
+    gpu="A10",
     timeout=30 * 60,
     volumes={"/root/.cache/huggingface": hf_cache},
     secrets=[modal.Secret.from_name("huggingface-secret")],
@@ -317,7 +361,15 @@ def _launch(argv: list[str]) -> None:
     p.add_argument("--kind", default="noise")
     p.add_argument("--no-soak", action="store_true")
     p.add_argument("--crosscheck", action="store_true", help="perfhound vs AIPerf on one card instead")
+    p.add_argument("--ab", metavar="A,B", help="vLLM versions A,B taking turns on one card, e.g. 0.35.0,0.35.0")
     a = p.parse_args(argv)
+    if a.ab:
+        version_a, version_b = a.ab.split(",")
+        call = modal.Function.from_name("perfhound-gpu-bench", "ab").spawn(
+            a.experiment, version_a, version_b, a.repeats, a.requests, a.load, not a.no_soak)
+        print(f"started A/B {a.experiment} ({version_a} vs {version_b}): call {call.object_id}")
+        print("Safe to close the laptop. Results appear in volume perfhound-results as each run ends.")
+        return
     if a.crosscheck:
         call = modal.Function.from_name("perfhound-gpu-bench", "crosscheck").spawn(a.experiment, 3, a.requests)
         print(f"started crosscheck {a.experiment}: call {call.object_id}")
