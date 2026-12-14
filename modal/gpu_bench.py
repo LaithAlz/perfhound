@@ -66,7 +66,7 @@ image = (
 # A/B between vLLM versions on ONE card (D60): every version gets its own environment
 # in /opt/vllm-<version>, so their libraries can't clash, and the A/B function starts
 # and stops them in turn on the same GPU. Add a version here, then redeploy.
-AB_VERSIONS = ("0.35.0",)
+AB_VERSIONS = ("0.34.0", "0.35.0")
 
 ab_image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -111,13 +111,17 @@ def bench(experiment: str, load: str, repeats: int, requests: int, soak: bool, k
         server.terminate()
 
 
-def _start_vllm(vllm_bin: str = "vllm") -> subprocess.Popen:
+def _start_vllm(vllm_bin: str = "vllm", log_path: str | None = None) -> subprocess.Popen:
     import urllib.request
 
     # start_new_session: the server and the helper processes it starts form their own
     # group, so _stop_vllm can stop all of them at once.
+    # log_path: keep everything the server prints. At startup vLLM prints the value of
+    # every setting, including the ones it chose itself (its defaults), so two versions'
+    # logs show whether a difference could be a changed default rather than changed code.
+    log = open(log_path, "w") if log_path else None
     server = subprocess.Popen([vllm_bin, "serve", MODEL, "--port", str(PORT), "--max-model-len", "4096"],
-                              start_new_session=True)
+                              start_new_session=True, stdout=log, stderr=subprocess.STDOUT if log else None)
     deadline = time.monotonic() + 20 * 60  # first start downloads 16 GB of model
     while True:
         try:
@@ -282,11 +286,17 @@ def ab(experiment: str, version_a: str, version_b: str, rounds: int, requests: i
             raise ValueError(f"vLLM {v} isn't in this image; add it to AB_VERSIONS and redeploy")
     versions = {"A": version_a, "B": version_b}
     running: list[subprocess.Popen] = []
+    logs = f"/results/{experiment}-logs"
+    os.makedirs(logs, exist_ok=True)
 
     def switch(arm: str) -> str:
         if running:
             _stop_vllm(running.pop())
-        running.append(_start_vllm(f"/opt/vllm-{versions[arm]}/bin/vllm"))
+        # One log per server start, numbered in order: 01-A-0.34.0.log, 02-B-0.35.0.log, ...
+        n = len(os.listdir(logs)) + 1
+        running.append(_start_vllm(f"/opt/vllm-{versions[arm]}/bin/vllm",
+                                   log_path=f"{logs}/{n:02d}-{arm}-{versions[arm]}.log"))
+        results.commit()
         return f"http://127.0.0.1:{PORT}"
 
     plan = _plan(experiment, "ab", tuple(float(x) for x in load.split(",")), rounds, requests, soak)
