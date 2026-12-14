@@ -467,7 +467,13 @@ async def _execute_ab_turns(plan: Plan, switch, a_subject, b_subject, log, after
 
     switch(arm) stops whatever server is running, starts arm "A" or "B", and returns
     its URL once it's ready. It blocks (loading a model takes about a minute), so it
-    runs in a thread.
+    runs in a thread. It may instead return (url, startup) where startup is
+    {"ready_s": seconds from start to ready, "metrics": {...}, "facts": {...},
+    "log": name of the saved server log}, as vllm_log.parse_startup and the Modal side
+    provide.
+
+    Every server start is also saved as a run of its own, workload "startup" (D61), so
+    startup time is compared with the same statistics as serving speed.
 
     Each round a coin flip picks the order, then each arm in turn: switch to it, run
     every load point (shuffled), and on to the other. The switch happens before EVERY
@@ -482,23 +488,49 @@ async def _execute_ab_turns(plan: Plan, switch, a_subject, b_subject, log, after
         subjects = {arm: f"{a_subject} [{arm}]" for arm in subjects}
     with _default_store(store) as store:
         ids = (store.machine(machine_info()), store.experiment(plan.experiment, "ab"))
+        starts = {"A": 0, "B": 0}
+
+        async def start(arm: str, session, repeat: int | None):
+            """Switch to arm, save the start as a "startup" run, return (target, seconds)."""
+            started = datetime.now(timezone.utc)
+            t0 = time.monotonic()
+            result = await asyncio.to_thread(switch, arm)
+            switch_s = time.monotonic() - t0
+            url, startup = result if isinstance(result, tuple) else (result, {})
+            target = await _target(session, url, plan, subjects[arm])
+            starts[arm] += 1
+            metrics = {"switch_s": switch_s} | startup.get("metrics", {})
+            if "ready_s" in startup:
+                metrics["ready_s"] = startup["ready_s"]
+            store.save_run(
+                db.RunRecord(
+                    experiment_id=ids[1], machine_id=ids[0], workload="startup", subject=target.subject,
+                    config={"kind": "server_start", "model": target.model},
+                    env=volatile_env() | {"server": target.info, "ab_arm": arm, "ab_round": repeat,
+                                          # The first start of each version is "cold": nothing
+                                          # it caches on disk exists yet. Later starts reuse it.
+                                          "start_for_arm": starts[arm], "server_log": startup.get("log")}
+                        | startup.get("facts", {}),
+                    repeat_idx=repeat if repeat is not None else -1,
+                    started_at=started, finished_at=datetime.now(timezone.utc), wall_s=switch_s,
+                ),
+                [], metrics,
+            )
+            return target, switch_s
+
         soak_env: dict = {}
         if plan.soak:
             # Warm the card up once, at the start. The heat belongs to the card, not a version.
-            url = await asyncio.to_thread(switch, "A")
             async with make_session() as session:
-                target = await _target(session, url, plan, subjects["A"])
+                target, _ = await start("A", session, None)
                 soak_env = await _soak(session, store, plan, target, ids[0], log)
         coin = random.Random(plan.seed)
         for repeat in range(plan.repeats):
             order = ["A", "B"] if coin.random() < 0.5 else ["B", "A"]
             for position, arm in enumerate(order):
-                t0 = time.monotonic()
-                url = await asyncio.to_thread(switch, arm)
-                reload_s = time.monotonic() - t0
                 # A fresh session per block: pooled connections to the stopped server are dead.
                 async with make_session() as session:
-                    target = await _target(session, url, plan, subjects[arm])
+                    target, reload_s = await start(arm, session, repeat)
                     points = list(plan.load_points)
                     coin.shuffle(points)
                     for point in points:

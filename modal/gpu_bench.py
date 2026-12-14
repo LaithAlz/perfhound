@@ -289,15 +289,22 @@ def ab(experiment: str, version_a: str, version_b: str, rounds: int, requests: i
     logs = f"/results/{experiment}-logs"
     os.makedirs(logs, exist_ok=True)
 
-    def switch(arm: str) -> str:
+    def switch(arm: str) -> tuple[str, dict]:
+        from perfhound.vllm_log import parse_startup
+
         if running:
             _stop_vllm(running.pop())
         # One log per server start, numbered in order: 01-A-0.34.0.log, 02-B-0.35.0.log, ...
         n = len(os.listdir(logs)) + 1
-        running.append(_start_vllm(f"/opt/vllm-{versions[arm]}/bin/vllm",
-                                   log_path=f"{logs}/{n:02d}-{arm}-{versions[arm]}.log"))
+        log_path = f"{logs}/{n:02d}-{arm}-{versions[arm]}.log"
+        t0 = time.monotonic()
+        running.append(_start_vllm(f"/opt/vllm-{versions[arm]}/bin/vllm", log_path=log_path))
+        ready_s = time.monotonic() - t0
         results.commit()
-        return f"http://127.0.0.1:{PORT}"
+        # Startup timings and choices, saved by perfhound as a "startup" run (D61).
+        with open(log_path) as f:
+            startup = parse_startup(f.read())
+        return f"http://127.0.0.1:{PORT}", startup | {"ready_s": ready_s, "log": os.path.basename(log_path)}
 
     plan = _plan(experiment, "ab", tuple(float(x) for x in load.split(",")), rounds, requests, soak)
     folder = f"/results/{experiment}"

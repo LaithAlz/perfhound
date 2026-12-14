@@ -130,7 +130,7 @@ def analyze(conn: psycopg.Connection, experiment: str) -> tuple[list[MetricNoise
         FROM runs r
         JOIN experiments e ON e.id = r.experiment_id
         JOIN run_metrics m ON m.run_id = r.id
-        WHERE e.name = %s
+        WHERE e.name = %s AND r.workload = 'inference'  -- not server starts
         ORDER BY r.started_at
         """,
         (experiment,),

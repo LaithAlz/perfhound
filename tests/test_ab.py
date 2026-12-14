@@ -153,10 +153,24 @@ def test_turns_record_round_and_reload_time(conn):
     _run_turns((20, 4), (20, 4), rounds=2, experiment="ab-turns-env")
     envs = [r[0] for r in conn.execute(
         "SELECT r.env FROM runs r JOIN experiments e ON e.id = r.experiment_id "
-        "WHERE e.name = 'ab-turns-env' ORDER BY r.started_at").fetchall()]
+        "WHERE e.name = 'ab-turns-env' AND r.workload = 'inference' ORDER BY r.started_at").fetchall()]
     assert len(envs) == 2 * 2 * 2  # rounds x arms x load points
     assert {e["ab_round"] for e in envs} == {0, 1}
     assert all("ab_reload_s" in e and e["ab_arm"] in ("A", "B") for e in envs)
+
+
+def test_every_server_start_is_saved_as_a_startup_run(conn):
+    _run_turns((20, 4), (20, 4), rounds=2, experiment="ab-turns-startup")
+    rows = conn.execute(
+        "SELECT r.env, (SELECT jsonb_object_agg(m.name, m.value) FROM run_metrics m WHERE m.run_id = r.id) "
+        "FROM runs r JOIN experiments e ON e.id = r.experiment_id "
+        "WHERE e.name = 'ab-turns-startup' AND r.workload = 'startup' ORDER BY r.started_at").fetchall()
+    assert len(rows) == 2 * 2  # one per block: rounds x arms
+    assert all("switch_s" in metrics for _, metrics in rows)
+    assert sorted(env["start_for_arm"] for env, _ in rows) == [1, 1, 2, 2]  # first start of each arm is marked
+    # Speed comparisons ignore them: a server start has no tokens per second.
+    from perfhound.compare import Selector, load_runs
+    assert len(load_runs(conn, Selector.parse("ab-turns-startup"))) == 2 * 2 * 2
 
 
 def test_turns_same_version_on_both_sides_is_labelled_apart(conn):
