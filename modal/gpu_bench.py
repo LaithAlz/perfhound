@@ -67,7 +67,10 @@ image = (
 # environment in /opt/vllm-<version>, so their libraries can't clash, and the versions
 # are started and stopped in turn on the same GPU. Add a version here, then redeploy.
 # Coarse sweep (D62): about every 4 months over the last year, plus the latest two.
-AB_VERSIONS = ("0.13.0", "0.20.0", "0.27.0", "0.34.0", "0.35.0")
+# Zoom (D64): every minor release between 0.13.0 and 0.20.0, where the coarse sweep
+# found a 2.5% per-token speed-up and a 12% first-token regression at 4 users.
+AB_VERSIONS = ("0.13.0", "0.14.0", "0.15.0", "0.16.0", "0.17.0", "0.18.0", "0.19.0", "0.20.0",
+               "0.27.0", "0.34.0", "0.35.0")
 
 # Based on NVIDIA's CUDA development image, which has the CUDA compiler (nvcc) and
 # headers (D63). Some versions build GPU code on the spot when first used: 0.27.0 builds
@@ -124,7 +127,8 @@ def bench(experiment: str, load: str, repeats: int, requests: int, soak: bool, k
         server.terminate()
 
 
-def _start_vllm(vllm_bin: str = "vllm", log_path: str | None = None) -> subprocess.Popen:
+def _start_vllm(vllm_bin: str = "vllm", log_path: str | None = None,
+                extra_args: list[str] = ()) -> subprocess.Popen:
     import urllib.request
 
     # start_new_session: the server and the helper processes it starts form their own
@@ -140,7 +144,8 @@ def _start_vllm(vllm_bin: str = "vllm", log_path: str | None = None) -> subproce
     bin_dir = os.path.dirname(vllm_bin)
     if bin_dir:
         env |= {"PATH": f"{bin_dir}:{env.get('PATH', '')}", "VIRTUAL_ENV": os.path.dirname(bin_dir)}
-    server = subprocess.Popen([vllm_bin, "serve", MODEL, "--port", str(PORT), "--max-model-len", "4096"],
+    server = subprocess.Popen([vllm_bin, "serve", MODEL, "--port", str(PORT), "--max-model-len", "4096",
+                               *extra_args],
                               start_new_session=True, stdout=log, stderr=subprocess.STDOUT if log else None, env=env)
     deadline = time.monotonic() + 20 * 60  # first start downloads 16 GB of model
     while True:
@@ -291,6 +296,18 @@ def crosscheck(experiment: str, rounds: int = 3, requests: int = 32) -> list[str
         server.terminate()
 
 
+def _split_spec(spec: str) -> tuple[str, list[str]]:
+    """An arm is a vLLM version, optionally with flags: "0.14.0 --no-async-scheduling".
+
+    Flags are for diagnosis (D65): turning one setting off on the same version shows
+    whether that setting explains a change. Detection runs use no flags (D61).
+    """
+    import shlex
+
+    version, *flags = shlex.split(spec)
+    return version, flags
+
+
 def _switcher(experiment: str, versions: dict[str, str]):
     """switch(arm) for perfhound's taking-turns code, plus the list holding the running server.
 
@@ -298,7 +315,8 @@ def _switcher(experiment: str, versions: dict[str, str]):
     free), starts versions[arm], saves its log, and returns the URL and what the log says
     about the start. The caller stops running[0] at the end, whatever happens.
     """
-    for v in versions.values():
+    for spec in versions.values():
+        v = _split_spec(spec)[0]
         if v not in AB_VERSIONS:
             raise ValueError(f"vLLM {v} isn't in this image; add it to AB_VERSIONS and redeploy")
     running: list[subprocess.Popen] = []
@@ -312,15 +330,17 @@ def _switcher(experiment: str, versions: dict[str, str]):
             _stop_vllm(running.pop())
         # One log per server start, numbered in order: 01-A-0.34.0.log (A/B), 02-0.20.0.log (sweep), ...
         n = len(os.listdir(logs)) + 1
+        version, flags = _split_spec(versions[arm])
         name = versions[arm] if arm == versions[arm] else f"{arm}-{versions[arm]}"
-        log_path = f"{logs}/{n:02d}-{name}.log"
+        log_path = f"{logs}/{n:02d}-{name.replace(' ', '_')}.log"
         t0 = time.monotonic()
-        running.append(_start_vllm(f"/opt/vllm-{versions[arm]}/bin/vllm", log_path=log_path))
+        running.append(_start_vllm(f"/opt/vllm-{version}/bin/vllm", log_path=log_path, extra_args=flags))
         ready_s = time.monotonic() - t0
         results.commit()
         # Startup timings and choices, saved by perfhound as a "startup" run (D61).
         with open(log_path) as f:
             startup = parse_startup(f.read())
+        startup["facts"] = startup.get("facts", {}) | {"vllm_flags": " ".join(flags)}
         return f"http://127.0.0.1:{PORT}", startup | {"ready_s": ready_s, "log": os.path.basename(log_path)}
 
     return switch, running
@@ -469,7 +489,8 @@ def _launch(argv: list[str]) -> None:
     p.add_argument("--kind", default="noise")
     p.add_argument("--no-soak", action="store_true")
     p.add_argument("--crosscheck", action="store_true", help="perfhound vs AIPerf on one card instead")
-    p.add_argument("--ab", metavar="A,B", help="vLLM versions A,B taking turns on one card, e.g. 0.35.0,0.35.0")
+    p.add_argument("--ab", metavar="A,B", help="vLLM versions A,B taking turns on one card, e.g. 0.35.0,0.35.0; "
+                   "an arm may carry flags: '0.14.0,0.14.0 --no-async-scheduling'")
     p.add_argument("--sweep", metavar="V1,V2,...", help="several vLLM versions taking turns on one card")
     a = p.parse_args(argv)
     if a.sweep:
