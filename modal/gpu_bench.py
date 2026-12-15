@@ -67,10 +67,14 @@ image = (
 # environment in /opt/vllm-<version>, so their libraries can't clash, and the versions
 # are started and stopped in turn on the same GPU. Add a version here, then redeploy.
 # Coarse sweep (D62): about every 4 months over the last year, plus the latest two.
-# Zoom (D64): every minor release between 0.13.0 and 0.20.0, where the coarse sweep
-# found a 2.5% per-token speed-up and a 12% first-token regression at 4 users.
-AB_VERSIONS = ("0.13.0", "0.14.0", "0.15.0", "0.16.0", "0.17.0", "0.18.0", "0.19.0", "0.20.0",
-               "0.27.0", "0.34.0", "0.35.0")
+# Zoom 1 (D64): every minor release from 0.13.0 to 0.20.0; it put the speed-up and
+# the slower first token in 0.14.0 (async scheduling, D65). 0.15 to 0.19 and 0.34 are
+# measured, so they are out of the image again (each version adds several GB); 0.14.0
+# stays as Week 5's known answer.
+# Zoom 2 (D66): every minor release from 0.20.0 to 0.27.0, to find where the first-token
+# penalty went away while the speed-up stayed.
+AB_VERSIONS = ("0.13.0", "0.14.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0",
+               "0.26.0", "0.27.0", "0.35.0")
 
 # Based on NVIDIA's CUDA development image, which has the CUDA compiler (nvcc) and
 # headers (D63). Some versions build GPU code on the spot when first used: 0.27.0 builds
