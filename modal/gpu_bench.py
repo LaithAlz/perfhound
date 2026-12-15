@@ -63,18 +63,31 @@ image = (
     .add_local_python_source("perfhound")
 )
 
-# A/B between vLLM versions on ONE card (D60): every version gets its own environment
-# in /opt/vllm-<version>, so their libraries can't clash, and the A/B function starts
-# and stops them in turn on the same GPU. Add a version here, then redeploy.
-AB_VERSIONS = ("0.34.0", "0.35.0")
+# A/B and sweeps between vLLM versions on ONE card (D60, D62): every version gets its own
+# environment in /opt/vllm-<version>, so their libraries can't clash, and the versions
+# are started and stopped in turn on the same GPU. Add a version here, then redeploy.
+# Coarse sweep (D62): about every 4 months over the last year, plus the latest two.
+AB_VERSIONS = ("0.13.0", "0.20.0", "0.27.0", "0.34.0", "0.35.0")
 
+# Based on NVIDIA's CUDA development image, which has the CUDA compiler (nvcc) and
+# headers (D63). Some versions build GPU code on the spot when first used: 0.27.0 builds
+# FlashInfer's sampling code at startup, and on a slim image without nvcc it crashes.
+# Real servers usually have the full toolkit, so this is the normal setup, not a special
+# one. CUDA 13.0 matches the PyTorch of every version here but 0.13.0 (12.8), which
+# never compiled anything in our runs. versions_report() lists each version's PyTorch.
 ab_image = (
-    modal.Image.debian_slim(python_version="3.12")
+    modal.Image.from_registry("nvidia/cuda:13.0.0-devel-ubuntu24.04", add_python="3.12")
+    .apt_install("build-essential")  # the C++ compiler nvcc works with
+    .run_commands("nvcc --version && g++ --version")  # fail the build, not a GPU run, if missing
     .pip_install("uv", "aiohttp>=3.10", "numpy>=2.0", "psycopg[binary]>=3.2")
     .run_commands(*[
         f"uv venv --python 3.12 /opt/vllm-{v} && uv pip install --python /opt/vllm-{v}/bin/python vllm=={v}"
         for v in AB_VERSIONS
     ])
+    # Where the CUDA toolkit is. Without it FlashInfer guesses from the first nvcc on
+    # PATH, finds the partial copy pip puts in each version's bin folder, and its
+    # compiler and headers don't match (D63).
+    .env({"CUDA_HOME": "/usr/local/cuda"})
     .env({"PERFHOUND_GIT_SHA": _git("rev-parse", "--short", "HEAD"),
           "PERFHOUND_GIT_DIRTY": "1" if _git("status", "--porcelain") else "0"})
     .add_local_python_source("perfhound")
@@ -120,8 +133,15 @@ def _start_vllm(vllm_bin: str = "vllm", log_path: str | None = None) -> subproce
     # every setting, including the ones it chose itself (its defaults), so two versions'
     # logs show whether a difference could be a changed default rather than changed code.
     log = open(log_path, "w") if log_path else None
+    # Run it as if its environment were activated: its own bin folder first on PATH. Tools
+    # it calls by name then come from the same version: 0.27.0 builds FlashInfer code at
+    # startup and runs "ninja", which pip put next to vllm, not on the system PATH (D63).
+    env = os.environ.copy()
+    bin_dir = os.path.dirname(vllm_bin)
+    if bin_dir:
+        env |= {"PATH": f"{bin_dir}:{env.get('PATH', '')}", "VIRTUAL_ENV": os.path.dirname(bin_dir)}
     server = subprocess.Popen([vllm_bin, "serve", MODEL, "--port", str(PORT), "--max-model-len", "4096"],
-                              start_new_session=True, stdout=log, stderr=subprocess.STDOUT if log else None)
+                              start_new_session=True, stdout=log, stderr=subprocess.STDOUT if log else None, env=env)
     deadline = time.monotonic() + 20 * 60  # first start downloads 16 GB of model
     while True:
         try:
@@ -129,8 +149,19 @@ def _start_vllm(vllm_bin: str = "vllm", log_path: str | None = None) -> subproce
             break
         except OSError:
             if server.poll() is not None or time.monotonic() > deadline:
+                # Keep the evidence: why it stopped (exit code, or still running at the
+                # deadline) and the end of what it printed. sweep-coarse-v1 failed with
+                # only "vLLM did not start" and a log cut off before the real error.
+                why = (f"exited with code {server.returncode}" if server.returncode is not None
+                       else "not ready after 20 minutes")
                 server.terminate()
-                raise RuntimeError("vLLM did not start")
+                tail = ""
+                if log is not None:
+                    log.flush()
+                    with open(log_path) as f:
+                        tail = "".join(f.readlines()[-40:])
+                    results.commit()  # so the full log survives this function failing
+                raise RuntimeError(f"vLLM did not start ({why}). Last lines of its log:\n{tail}")
             time.sleep(2)
     hf_cache.commit()
     return server
@@ -260,6 +291,71 @@ def crosscheck(experiment: str, rounds: int = 3, requests: int = 32) -> list[str
         server.terminate()
 
 
+def _switcher(experiment: str, versions: dict[str, str]):
+    """switch(arm) for perfhound's taking-turns code, plus the list holding the running server.
+
+    switch stops whichever version is running (waiting until the GPU's memory is really
+    free), starts versions[arm], saves its log, and returns the URL and what the log says
+    about the start. The caller stops running[0] at the end, whatever happens.
+    """
+    for v in versions.values():
+        if v not in AB_VERSIONS:
+            raise ValueError(f"vLLM {v} isn't in this image; add it to AB_VERSIONS and redeploy")
+    running: list[subprocess.Popen] = []
+    logs = f"/results/{experiment}-logs"
+    os.makedirs(logs, exist_ok=True)
+
+    def switch(arm: str) -> tuple[str, dict]:
+        from perfhound.vllm_log import parse_startup
+
+        if running:
+            _stop_vllm(running.pop())
+        # One log per server start, numbered in order: 01-A-0.34.0.log (A/B), 02-0.20.0.log (sweep), ...
+        n = len(os.listdir(logs)) + 1
+        name = versions[arm] if arm == versions[arm] else f"{arm}-{versions[arm]}"
+        log_path = f"{logs}/{n:02d}-{name}.log"
+        t0 = time.monotonic()
+        running.append(_start_vllm(f"/opt/vllm-{versions[arm]}/bin/vllm", log_path=log_path))
+        ready_s = time.monotonic() - t0
+        results.commit()
+        # Startup timings and choices, saved by perfhound as a "startup" run (D61).
+        with open(log_path) as f:
+            startup = parse_startup(f.read())
+        return f"http://127.0.0.1:{PORT}", startup | {"ready_s": ready_s, "log": os.path.basename(log_path)}
+
+    return switch, running
+
+
+@app.function(
+    image=ab_image,
+    gpu="A10",
+    timeout=4 * 60 * 60,
+    volumes={"/results": results, "/root/.cache/huggingface": hf_cache},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+)
+def sweep(experiment: str, versions: list[str], passes: int, requests: int, load: str, soak: bool) -> list[str]:
+    """Several vLLM versions taking turns on this one card (Week 4, D62).
+
+    Each pass loads every version once, in a fresh shuffled order, and measures it at
+    every load point. 5 versions x 3 passes at 1 and 4 users is about 70 minutes.
+    """
+    import asyncio
+
+    from perfhound.bench import execute_sweep
+    from perfhound.store import FileStore
+
+    switch, running = _switcher(experiment, {v: v for v in versions})
+    plan = _plan(experiment, "sweep", tuple(float(x) for x in load.split(",")), passes, requests, soak)
+    folder = f"/results/{experiment}"
+    try:
+        asyncio.run(execute_sweep(plan, list(versions), switch, {v: f"vllm@{v}" for v in versions},
+                                  store=FileStore(folder, after_save=results.commit)))
+    finally:
+        if running:
+            _stop_vllm(running.pop())
+    return sorted(os.listdir(folder))
+
+
 @app.function(
     image=ab_image,
     gpu="A10",
@@ -281,31 +377,8 @@ def ab(experiment: str, version_a: str, version_b: str, rounds: int, requests: i
     from perfhound.bench import execute_ab
     from perfhound.store import FileStore
 
-    for v in (version_a, version_b):
-        if v not in AB_VERSIONS:
-            raise ValueError(f"vLLM {v} isn't in this image; add it to AB_VERSIONS and redeploy")
     versions = {"A": version_a, "B": version_b}
-    running: list[subprocess.Popen] = []
-    logs = f"/results/{experiment}-logs"
-    os.makedirs(logs, exist_ok=True)
-
-    def switch(arm: str) -> tuple[str, dict]:
-        from perfhound.vllm_log import parse_startup
-
-        if running:
-            _stop_vllm(running.pop())
-        # One log per server start, numbered in order: 01-A-0.34.0.log, 02-B-0.35.0.log, ...
-        n = len(os.listdir(logs)) + 1
-        log_path = f"{logs}/{n:02d}-{arm}-{versions[arm]}.log"
-        t0 = time.monotonic()
-        running.append(_start_vllm(f"/opt/vllm-{versions[arm]}/bin/vllm", log_path=log_path))
-        ready_s = time.monotonic() - t0
-        results.commit()
-        # Startup timings and choices, saved by perfhound as a "startup" run (D61).
-        with open(log_path) as f:
-            startup = parse_startup(f.read())
-        return f"http://127.0.0.1:{PORT}", startup | {"ready_s": ready_s, "log": os.path.basename(log_path)}
-
+    switch, running = _switcher(experiment, versions)
     plan = _plan(experiment, "ab", tuple(float(x) for x in load.split(",")), rounds, requests, soak)
     folder = f"/results/{experiment}"
     try:
@@ -353,6 +426,24 @@ def swap_smoke(version: str = AB_VERSIONS[0], cycles: int = 3) -> list[dict]:
     return out
 
 
+@app.function(image=ab_image, timeout=10 * 60)
+def versions_report() -> dict[str, str]:
+    """What each installed vLLM version runs on: PyTorch, the CUDA it was built for, FlashInfer.
+
+    No GPU needed. Used to pick a CUDA compiler that matches every version (D63).
+    """
+    code = ("import torch, importlib.metadata as m\n"
+            "try: fi = m.version('flashinfer-python')\n"
+            "except m.PackageNotFoundError: fi = 'none'\n"
+            "print(f'torch {torch.__version__}, CUDA {torch.version.cuda}, flashinfer {fi}')")
+    out = {}
+    for v in AB_VERSIONS:
+        r = subprocess.run([f"/opt/vllm-{v}/bin/python", "-c", code], capture_output=True, text=True)
+        out[v] = r.stdout.strip() or r.stderr.strip()[-300:]
+        print(v, out[v])
+    return out
+
+
 @app.local_entrypoint()
 def main(experiment: str, load: str = "1,4", repeats: int = 2, requests: int = 32, soak: bool = True,
          kind: str = "sweep", cards: int = 1):
@@ -379,7 +470,15 @@ def _launch(argv: list[str]) -> None:
     p.add_argument("--no-soak", action="store_true")
     p.add_argument("--crosscheck", action="store_true", help="perfhound vs AIPerf on one card instead")
     p.add_argument("--ab", metavar="A,B", help="vLLM versions A,B taking turns on one card, e.g. 0.35.0,0.35.0")
+    p.add_argument("--sweep", metavar="V1,V2,...", help="several vLLM versions taking turns on one card")
     a = p.parse_args(argv)
+    if a.sweep:
+        versions = a.sweep.split(",")
+        call = modal.Function.from_name("perfhound-gpu-bench", "sweep").spawn(
+            a.experiment, versions, a.repeats, a.requests, a.load, not a.no_soak)
+        print(f"started sweep {a.experiment} ({', '.join(versions)}; {a.repeats} passes): call {call.object_id}")
+        print("Safe to close the laptop. Results appear in volume perfhound-results as each run ends.")
+        return
     if a.ab:
         version_a, version_b = a.ab.split(",")
         call = modal.Function.from_name("perfhound-gpu-bench", "ab").spawn(

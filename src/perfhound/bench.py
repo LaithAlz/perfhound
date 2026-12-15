@@ -430,7 +430,11 @@ async def execute_ab(
         raise ValueError("give b_url (two servers running at once) or switch (taking turns), not both")
     ensure_quiet(plan, machine_info())
     if switch is not None:
-        return await _execute_ab_turns(plan, switch, a_subject, b_subject, log, after_round, store)
+        subjects = {"A": a_subject, "B": b_subject}
+        if a_subject is not None and a_subject == b_subject:
+            # A/A: the same version on both sides. Label them apart.
+            subjects = {arm: f"{a_subject} [{arm}]" for arm in subjects}
+        return await _execute_turns(plan, ["A", "B"], subjects, switch, log, after_round, store, "ab")
     out: dict[float, dict[str, list[dict]]] = {p: {"A": [], "B": []} for p in plan.load_points}
     async with make_session() as session:
         targets = {
@@ -462,10 +466,27 @@ async def execute_ab(
     return out
 
 
-async def _execute_ab_turns(plan: Plan, switch, a_subject, b_subject, log, after_round, store):
-    """A/B where only one server can run at a time (D60).
+async def execute_sweep(plan: Plan, arms: list[str], switch, subjects: dict[str, str] | None = None,
+                        log=print, after_round=None, store=None) -> dict[float, dict[str, list[dict]]]:
+    """Many versions taking turns on one card (Week 4, D62).
 
-    switch(arm) stops whatever server is running, starts arm "A" or "B", and returns
+    The same as A/B taking turns, with more arms: each pass loads every arm once, in a
+    freshly shuffled order, so no version always gets the same slot (first after the
+    warm-up, last, right after a particular neighbour). plan.repeats = passes.
+    subjects maps arm to the name stored with its runs (default: the arm itself).
+    """
+    if len(set(arms)) != len(arms) or len(arms) < 2:
+        raise ValueError("a sweep needs at least two different arms")
+    ensure_quiet(plan, machine_info())
+    subjects = {arm: (subjects or {}).get(arm, arm) for arm in arms}
+    return await _execute_turns(plan, list(arms), subjects, switch, log, after_round, store, "sweep")
+
+
+async def _execute_turns(plan: Plan, arms: list[str], subjects: dict[str, str], switch, log, after_round,
+                         store, kind: str):
+    """Arms that can't run at once (two vLLM versions on one GPU, D60) take turns.
+
+    switch(arm) stops whatever server is running, starts that arm, and returns
     its URL once it's ready. It blocks (loading a model takes about a minute), so it
     runs in a thread. It may instead return (url, startup) where startup is
     {"ready_s": seconds from start to ready, "metrics": {...}, "facts": {...},
@@ -475,22 +496,35 @@ async def _execute_ab_turns(plan: Plan, switch, a_subject, b_subject, log, after
     Every server start is also saved as a run of its own, workload "startup" (D61), so
     startup time is compared with the same statistics as serving speed.
 
-    Each round a coin flip picks the order, then each arm in turn: switch to it, run
-    every load point (shuffled), and on to the other. The switch happens before EVERY
-    block, even when the same arm ends one round and starts the next: that way every
-    block starts from the same state (fresh load, same short cool-down), whatever the
-    coin says.
-    """
-    out: dict[float, dict[str, list[dict]]] = {p: {"A": [], "B": []} for p in plan.load_points}
-    subjects = {"A": a_subject, "B": b_subject}
-    if a_subject is not None and a_subject == b_subject:
-        # A/A: the same version on both sides. Label them apart.
-        subjects = {arm: f"{a_subject} [{arm}]" for arm in subjects}
-    with _default_store(store) as store:
-        ids = (store.machine(machine_info()), store.experiment(plan.experiment, "ab"))
-        starts = {"A": 0, "B": 0}
+    Each round the order is randomised (a coin flip for two arms, a shuffle for more),
+    then each arm in turn: switch to it, run every load point (shuffled), and on to
+    the next. The switch happens before EVERY block, even when the same arm ends one
+    round and starts the next: that way every block starts from the same state (fresh
+    load, same short cool-down), whatever the order.
 
-        async def start(arm: str, session, repeat: int | None):
+    Each run records arm, round, position in the round and reload time. For A/B the
+    same facts are also stored under the older names ab_arm, ab_round, ab_went_first
+    and ab_reload_s, which earlier studies and analyses use.
+    """
+    out: dict[float, dict[str, list[dict]]] = {p: {arm: [] for arm in arms} for p in plan.load_points}
+
+    def turn_env(arm, repeat, position, reload_s=None) -> dict:
+        env = {"arm": arm, "round": repeat, "position": position}
+        if reload_s is not None:
+            env["reload_s"] = round(reload_s, 1)
+        if kind == "ab":
+            env |= {"ab_arm": arm, "ab_round": repeat}
+            if position is not None:
+                env["ab_went_first"] = position == 0
+            if reload_s is not None:
+                env["ab_reload_s"] = round(reload_s, 1)
+        return env
+
+    with _default_store(store) as store:
+        ids = (store.machine(machine_info()), store.experiment(plan.experiment, kind))
+        starts = {arm: 0 for arm in arms}
+
+        async def start(arm: str, session, repeat: int | None, position: int | None):
             """Switch to arm, save the start as a "startup" run, return (target, seconds)."""
             started = datetime.now(timezone.utc)
             t0 = time.monotonic()
@@ -506,10 +540,10 @@ async def _execute_ab_turns(plan: Plan, switch, a_subject, b_subject, log, after
                 db.RunRecord(
                     experiment_id=ids[1], machine_id=ids[0], workload="startup", subject=target.subject,
                     config={"kind": "server_start", "model": target.model},
-                    env=volatile_env() | {"server": target.info, "ab_arm": arm, "ab_round": repeat,
-                                          # The first start of each version is "cold": nothing
-                                          # it caches on disk exists yet. Later starts reuse it.
-                                          "start_for_arm": starts[arm], "server_log": startup.get("log")}
+                    env=volatile_env() | {"server": target.info} | turn_env(arm, repeat, position)
+                        # The first start of each version is "cold": nothing it caches on
+                        # disk exists yet. Later starts reuse it.
+                        | {"start_for_arm": starts[arm], "server_log": startup.get("log")}
                         | startup.get("facts", {}),
                     repeat_idx=repeat if repeat is not None else -1,
                     started_at=started, finished_at=datetime.now(timezone.utc), wall_s=switch_s,
@@ -522,22 +556,25 @@ async def _execute_ab_turns(plan: Plan, switch, a_subject, b_subject, log, after
         if plan.soak:
             # Warm the card up once, at the start. The heat belongs to the card, not a version.
             async with make_session() as session:
-                target, _ = await start("A", session, None)
+                target, _ = await start(arms[0], session, None, None)
                 soak_env = await _soak(session, store, plan, target, ids[0], log)
         coin = random.Random(plan.seed)
         for repeat in range(plan.repeats):
-            order = ["A", "B"] if coin.random() < 0.5 else ["B", "A"]
+            order = list(arms)
+            if len(order) == 2:
+                order = order if coin.random() < 0.5 else order[::-1]  # same draws as before D62
+            else:
+                coin.shuffle(order)
             for position, arm in enumerate(order):
                 # A fresh session per block: pooled connections to the stopped server are dead.
                 async with make_session() as session:
-                    target, reload_s = await start(arm, session, repeat)
+                    target, reload_s = await start(arm, session, repeat, position)
                     points = list(plan.load_points)
                     coin.shuffle(points)
                     for point in points:
                         _, metrics = await _run_once(
                             session, store, plan, target, point, repeat, ids,
-                            extra_env=soak_env | {"ab_arm": arm, "ab_went_first": position == 0,
-                                                  "ab_round": repeat, "ab_reload_s": round(reload_s, 1)},
+                            extra_env=soak_env | turn_env(arm, repeat, position, reload_s),
                             log=log,
                         )
                         out[point][arm].append(metrics)

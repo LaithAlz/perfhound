@@ -16,8 +16,9 @@ import re
 # (metric name, pattern, which group holds the number)
 _METRICS = [
     ("load_weights_s", r"Loading weights took ([\d.]+) seconds", 1),
-    ("model_memory_gib", r"Model loading took ([\d.]+) GiB memory", 1),
-    ("model_load_s", r"Model loading took [\d.]+ GiB memory and ([\d.]+) seconds", 1),
+    # 0.27.0 leaves out the word "memory": "Model loading took 15.0 GiB and 6.3 seconds".
+    ("model_memory_gib", r"Model loading took ([\d.]+) GiB", 1),
+    ("model_load_s", r"Model loading took [\d.]+ GiB (?:memory )?and ([\d.]+) seconds", 1),
     ("graph_capture_s", r"Graph capturing finished in ([\d.]+) secs", 1),
     ("init_engine_s", r"init engine .*?took ([\d.]+) s", 1),
     ("compile_s", r"init engine .*?\(compilation: ([\d.]+) s\)", 1),

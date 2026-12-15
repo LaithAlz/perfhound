@@ -45,3 +45,11 @@ def test_missing_lines_are_left_out_not_guessed():
     assert "graph_capture_s" not in m and "kv_cache_gib" not in m
     assert m["compile_s"] == 18.44
     assert parse_startup("") == {"metrics": {}, "facts": {}}
+
+
+def test_model_loading_line_without_the_word_memory():
+    """vLLM 0.27.0 prints the model loading line without "memory"."""
+    line = ("(EngineCore pid=430) INFO 12-14 21:25:24 [model_runner.py:329] "
+            "Model loading took 15.0 GiB and 6.968533 seconds")
+    m = parse_startup(line)["metrics"]
+    assert m["model_memory_gib"] == 15.0 and m["model_load_s"] == 6.968533
