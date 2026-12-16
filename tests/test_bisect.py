@@ -74,3 +74,78 @@ def test_rejects_a_bad_label_and_a_list_too_short():
         bisect(["c0", "c1", "c2"], lambda c: "fast")
     with pytest.raises(ValueError):
         bisect(["c0"], lambda c: OLD)
+
+
+# ------------------------------------------------------------------ the labeller
+
+from perfhound.bisect import UNCLEAR, check_ends, classify, label_until_clear  # noqa: E402
+
+OLD_END = [34.97, 34.95, 34.99]  # time per token, ms, on one card (zoom sweep, 0.13.0)
+NEW_END = [34.29, 34.31, 34.27]  # 0.14.0; the halfway line is 34.63
+
+
+def feed(values):
+    it = iter(values)
+    return lambda: next(it)
+
+
+def test_a_commit_like_the_new_end_is_new_after_3_runs():
+    result = label_until_clear(feed([34.30, 34.28, 34.31]), OLD_END, NEW_END, log=lambda m: None)
+    assert result.label == "new" and len(result.runs) == 3
+    assert result.line == pytest.approx(34.63)
+
+
+def test_a_commit_like_the_old_end_is_old():
+    assert classify([34.96, 34.98, 34.97], OLD_END, NEW_END).label == "old"
+
+
+def test_a_close_call_gets_more_runs_before_a_label():
+    # Near the line and noisy at first: unclear at 3 runs, settled by 6.
+    values = [34.30, 34.60, 34.25, 34.30, 34.31, 34.29]
+    result = label_until_clear(feed(values), OLD_END, NEW_END, log=lambda m: None)
+    assert classify(values[:3], OLD_END, NEW_END).label == UNCLEAR
+    assert result.label == "new" and len(result.runs) == 6
+
+
+def test_a_commit_right_on_the_line_is_unclear_after_12_runs_not_guessed():
+    values = [34.63 + d for d in (0.05, -0.05) * 6]
+    result = label_until_clear(feed(values), OLD_END, NEW_END, log=lambda m: None)
+    assert result.label == UNCLEAR and len(result.runs) == 12
+
+
+def test_works_when_the_new_end_is_the_higher_number():
+    # First token at 4 users went UP at 0.14.0: old 236 ms, new 261 ms.
+    old_end, new_end = [236.0, 234.0, 238.0], [261.0, 259.0, 263.0]
+    assert classify([260.0, 262.0, 258.0], old_end, new_end).label == "new"
+    assert classify([235.0, 237.0, 236.0], old_end, new_end).label == "old"
+
+
+def test_refuses_ends_that_are_not_clearly_different():
+    with pytest.raises(ValueError, match="not clearly different"):
+        check_ends([34.9, 35.0, 34.8], [34.95, 34.85, 35.0])
+    check_ends(OLD_END, NEW_END)  # the real ends are fine
+
+
+@pytest.mark.parametrize("wobble, max_unclear", [(0.015, 0.05), (0.04, 0.40)])
+def test_wrong_labels_are_rare_even_on_a_noisy_measure(wobble, max_unclear):
+    # Measured, not assumed (like adaptive.simulate). First token at 4 users moved about
+    # 11%; across our sweeps its run-to-run wobble was 1.4% typically, up to 7.9% at worst.
+    # A commit truly like one end must almost never get the other end's label. "Unclear"
+    # is allowed: it costs runs, not truth. At 4% wobble, ends of 6 runs leave the line
+    # itself uncertain, so many commits come out unclear: noisy measures need longer ends.
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    old_mean, new_mean = 268.0, 238.0
+    sd = old_mean * wobble
+    trials, wrong, unclear = 2000, 0, 0
+    for _ in range(trials):
+        old_end = list(rng.normal(old_mean, sd, 6))
+        new_end = list(rng.normal(new_mean, sd, 6))
+        truth = rng.choice(["old", "new"])
+        mean = old_mean if truth == "old" else new_mean
+        result = label_until_clear(lambda: rng.normal(mean, sd), old_end, new_end, log=lambda m: None)
+        wrong += result.label not in (truth, UNCLEAR)
+        unclear += result.label == UNCLEAR
+    assert wrong / trials < 0.01
+    assert unclear / trials < max_unclear

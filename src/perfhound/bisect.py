@@ -13,12 +13,21 @@ testable in a fraction of a second, with no GPU.
 A skipped commit is worked around by testing its nearest neighbour instead. If the only
 commits left are skipped ones, the answer is a short list instead of one commit, the
 same as `git bisect` reports ("the first bad commit could be any of ...").
+
+The labeller (bottom of the file) turns measurements into "old" or "new" (D71): it
+labels a commit only when its range is clearly on one side of the halfway line between
+the two ends, measures more when not, and says "unclear" after 12 runs. The search
+treats "unclear" like "skip": a commit we could not judge is handled like one we could
+not test.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
+
+import numpy as np
 
 OLD, NEW, SKIP = "old", "new", "skip"
 
@@ -74,3 +83,78 @@ def _pick(last_old: int, first_new: int, skipped: set[int]) -> int | None:
             if last_old < i < first_new and i not in skipped:
                 return i
     return None
+
+
+# ------------------------------------------------------------------ the labeller
+
+LABEL_CHECKPOINTS = (3, 6, 12)
+LABEL_CONFIDENCE = 0.99
+UNCLEAR = "unclear"
+
+
+@dataclass
+class Label:
+    label: str  # "old", "new" or "unclear"
+    runs: list[float]
+    line: float  # the halfway line between the two ends
+    low: float  # range the commit's true value could be in, minus the line
+    high: float
+
+
+def check_ends(old_end: list[float], new_end: list[float]) -> None:
+    """The two ends must be clearly different on this card, or there is nothing to find."""
+    from perfhound.compare import compare
+
+    c = compare(old_end, new_end, LABEL_CONFIDENCE)
+    if not c.clear:
+        raise ValueError(
+            f"the two ends are not clearly different on this card ({c.change_pct:+.2f}%, could be "
+            f"{c.low_pct:+.2f}% to {c.high_pct:+.2f}%): a bisect would only follow noise"
+        )
+
+
+def classify(runs: list[float], old_end: list[float], new_end: list[float],
+             confidence: float = LABEL_CONFIDENCE) -> Label:
+    """Which end do these runs look like? "unclear" if the range crosses the halfway line.
+
+    The line is the midpoint of the two ends' averages. The gap between the commit's
+    average and the line is uncertain for three reasons: the commit's own wobble, and
+    the wobble of each end's average (each counts a quarter, because the line is half
+    of each). The range widens that by a t multiplier, as in compare.py.
+    """
+    from perfhound.noise import t_multiplier
+
+    c, o, n = (np.asarray(x, dtype=float) for x in (runs, old_end, new_end))
+    if min(len(c), len(o), len(n)) < 2:
+        raise ValueError("need at least 2 runs of the commit and of each end")
+    line = (o.mean() + n.mean()) / 2
+    gap = c.mean() - line
+    parts = [c.var(ddof=1) / len(c), o.var(ddof=1) / len(o) / 4, n.var(ddof=1) / len(n) / 4]
+    sizes = [len(c), len(o), len(n)]
+    uncertainty = math.sqrt(sum(parts))
+    # Welch-Satterthwaite: how many runs' worth of evidence the uncertainty rests on.
+    df = sum(parts) ** 2 / sum(p**2 / (k - 1) for p, k in zip(parts, sizes)) if sum(parts) else sum(sizes) - 3
+    margin = t_multiplier(max(1, math.floor(df)), confidence) * uncertainty
+    low, high = gap - margin, gap + margin
+
+    old_side = 1 if o.mean() > line else -1  # which side of the line the old end is on
+    if low > 0 or high < 0:
+        on_old_side = (low > 0) == (old_side > 0)
+        label = OLD if on_old_side else NEW
+    else:
+        label = UNCLEAR
+    return Label(label, [float(x) for x in c], float(line), float(low), float(high))
+
+
+def label_until_clear(measure_once: Callable[[], float], old_end: list[float], new_end: list[float],
+                      checkpoints=LABEL_CHECKPOINTS, log=print) -> Label:
+    """Measure one commit until it is clearly old or new, peeking only at the checkpoints."""
+    runs: list[float] = []
+    while True:
+        runs.append(measure_once())
+        if len(runs) in checkpoints:
+            result = classify(runs, old_end, new_end)
+            log(f"    after {len(runs)} runs: average {np.mean(runs):.3f}, line {result.line:.3f}, "
+                f"gap could be {result.low:+.3f} to {result.high:+.3f} -> {result.label}")
+            if result.label != UNCLEAR or len(runs) == max(checkpoints):
+                return result
