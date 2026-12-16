@@ -149,3 +149,24 @@ def test_wrong_labels_are_rare_even_on_a_noisy_measure(wobble, max_unclear):
         unclear += result.label == UNCLEAR
     assert wrong / trials < 0.01
     assert unclear / trials < max_unclear
+
+
+# ------------------------------------------------------------- per-commit packages
+
+from perfhound.bisect import wheel_url  # noqa: E402
+
+SHA = "11b6af5280d6d6dfb8953af16e67b25f819b3be9"
+PAGE = f"""<html><body>
+<a href="../../{SHA}/vllm-0.14.0rc1-cp38-abi3-manylinux_2_31_aarch64.whl">a</a><br/>
+<a href="../../{SHA}/vllm-0.14.0rc1-cp38-abi3-manylinux_2_31_x86_64.whl">b</a><br/>
+<a href="../../{SHA}/vllm-0.14.0rc1.dev539%2Bg11b6af528-cp38-abi3-manylinux_2_31_x86_64.whl">c</a><br/>
+</body></html>"""
+
+
+def test_picks_one_linux_x86_package_when_a_commit_lists_two():
+    assert wheel_url(PAGE, SHA) == f"https://wheels.vllm.ai/{SHA}/vllm-0.14.0rc1-cp38-abi3-manylinux_2_31_x86_64.whl"
+
+
+def test_no_package_means_none():
+    assert wheel_url("<html><body></body></html>", SHA) is None
+    assert wheel_url(PAGE, "0" * 40) is None  # a page for a different commit doesn't count

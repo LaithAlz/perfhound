@@ -36,6 +36,7 @@ OLD, NEW, SKIP = "old", "new", "skip"
 class BisectResult:
     culprits: list[str]  # one commit if found exactly; several if skips hide which one
     tested: list[tuple[str, str]] = field(default_factory=list)  # (commit, label) in order
+    ends: dict[str, list[float]] = field(default_factory=dict)  # the two ends' runs, if measured
 
     @property
     def found(self) -> str | None:
@@ -158,3 +159,25 @@ def label_until_clear(measure_once: Callable[[], float], old_end: list[float], n
                 f"gap could be {result.low:+.3f} to {result.high:+.3f} -> {result.label}")
             if result.label != UNCLEAR or len(runs) == max(checkpoints):
                 return result
+
+
+# ------------------------------------------------------------- per-commit packages
+
+WHEELS = "https://wheels.vllm.ai"
+
+
+def wheel_url(index_html: str, commit: str) -> str | None:
+    """The Linux x86 vLLM package for one commit, from its page on wheels.vllm.ai (D68).
+
+    The page lists packages as links like
+    ../../<commit>/vllm-0.14.0rc1.dev168%2Bgc2ff33cc8-cp38-abi3-manylinux_2_31_x86_64.whl
+    Some commits list two (a release-candidate name and a dev name for the same build);
+    either is that commit, so take the first. None when the commit has no package.
+    """
+    import re
+
+    found = re.findall(r'href="\.\./\.\./([0-9a-f]{40})/(vllm-[^"]+x86_64\.whl)"', index_html)
+    for sha, name in found:
+        if sha == commit:
+            return f"{WHEELS}/{sha}/{name}"
+    return None

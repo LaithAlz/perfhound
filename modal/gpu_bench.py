@@ -450,6 +450,113 @@ def swap_smoke(version: str = AB_VERSIONS[0], cycles: int = 3) -> list[dict]:
     return out
 
 
+def _install_commit(commit: str) -> str | None:
+    """Install one commit's vLLM from its prebuilt package (D68), in a folder of its own.
+
+    Returns the path to its vllm program, or None when the commit has no package.
+    Installed at bisect time, not baked into the image: nobody knows in advance which
+    commits a bisect will visit. uv keeps downloads in its cache, so PyTorch (several GB)
+    is downloaded once per PyTorch version, not once per commit.
+    """
+    import urllib.error
+    import urllib.request
+
+    from perfhound.bisect import WHEELS, wheel_url
+
+    try:
+        page = urllib.request.urlopen(f"{WHEELS}/{commit}/vllm/", timeout=60).read().decode()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+    url = wheel_url(page, commit)
+    if url is None:
+        return None
+    venv = f"/opt/bisect/vllm-{commit[:9]}"
+    done = subprocess.run(f"uv venv --python 3.12 {venv} && uv pip install --python {venv}/bin/python '{url}'",
+                          shell=True, capture_output=True, text=True)
+    if done.returncode != 0:  # treated like a server that won't start: this commit is untestable
+        raise RuntimeError(f"installing {commit[:9]} failed: {done.stderr.strip()[-2000:]}")
+    return f"{venv}/bin/vllm"
+
+
+def _commit_switcher(experiment: str):
+    """Like _switcher, but for single commits: install the commit's package, then start it.
+
+    Returns None for a commit with no package. The previous commit's folder is deleted
+    once its server is stopped, so a long bisect doesn't fill the disk.
+    """
+    import shutil
+
+    running: list[subprocess.Popen] = []
+    installed: list[str] = []
+    logs = f"/results/{experiment}-logs"
+    os.makedirs(logs, exist_ok=True)
+
+    def switch(commit: str):
+        from perfhound.vllm_log import parse_startup
+
+        if running:
+            _stop_vllm(running.pop())
+        while installed:
+            shutil.rmtree(installed.pop(), ignore_errors=True)
+        t0 = time.monotonic()
+        vllm_bin = _install_commit(commit)
+        install_s = time.monotonic() - t0
+        if vllm_bin is None:
+            return None
+        installed.append(os.path.dirname(os.path.dirname(vllm_bin)))
+        n = len(os.listdir(logs)) + 1
+        log_path = f"{logs}/{n:02d}-{commit[:9]}.log"
+        t0 = time.monotonic()
+        running.append(_start_vllm(vllm_bin, log_path=log_path))
+        ready_s = time.monotonic() - t0
+        results.commit()
+        with open(log_path) as f:
+            startup = parse_startup(f.read())
+        startup["facts"] = startup.get("facts", {}) | {"commit": commit, "install_s": round(install_s, 1)}
+        return f"http://127.0.0.1:{PORT}", startup | {"ready_s": ready_s, "log": os.path.basename(log_path)}
+
+    return switch, running
+
+
+@app.function(
+    image=ab_image,
+    gpu="A10",
+    timeout=4 * 60 * 60,
+    volumes={"/results": results, "/root/.cache/huggingface": hf_cache},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+)
+def bisect_vllm(experiment: str, commits: list[str], requests: int, soak: bool, load: float = 1.0,
+                metric: str = "tpot_mean_ms", end_runs: int = 3) -> dict:
+    """Find the commit where `metric` changed, the whole search on this one card (D67 to D72).
+
+    The loop runs here, not on the laptop (D72): one container is one card for its whole
+    life, and the laptop can close. Every run is saved as it ends; the answer is also
+    written to /results/<experiment>-bisect.json.
+    """
+    import json
+
+    from perfhound.bench import execute_bisect
+    from perfhound.store import FileStore
+
+    switch, running = _commit_switcher(experiment)
+    plan = _plan(experiment, "bisect", (load,), 1, requests, soak)
+    try:
+        result = execute_bisect(plan, commits, switch, metric, end_runs,
+                                store=FileStore(f"/results/{experiment}", after_save=results.commit))
+    finally:
+        if running:
+            _stop_vllm(running.pop())
+    summary = {"culprits": result.culprits, "tested": result.tested, "ends": result.ends,
+               "metric": metric, "load": load, "commits": len(commits),
+               "good": commits[0], "bad": commits[-1]}
+    with open(f"/results/{experiment}-bisect.json", "w") as f:
+        json.dump(summary, f, indent=2)
+    results.commit()
+    return summary
+
+
 @app.function(image=ab_image, timeout=10 * 60)
 def versions_report() -> dict[str, str]:
     """What each installed vLLM version runs on: PyTorch, the CUDA it was built for, FlashInfer.
@@ -480,6 +587,19 @@ def main(experiment: str, load: str = "1,4", repeats: int = 2, requests: int = 3
         print(f"{len(files)} run files saved in Modal volume perfhound-results/{name}")
 
 
+def _commits_between(good: str, bad: str) -> list[str]:
+    """[good, every commit after it on the way to bad, oldest first], from GitHub (via gh)."""
+    import json
+
+    out = subprocess.run(["gh", "api", "--paginate", f"repos/vllm-project/vllm/compare/{good}...{bad}?per_page=100",
+                          "-q", ".commits[].sha"], capture_output=True, text=True, check=True).stdout.split()
+    full_good = json.loads(subprocess.run(["gh", "api", f"repos/vllm-project/vllm/commits/{good}"],
+                                          capture_output=True, text=True, check=True).stdout)["sha"]
+    if not out or not out[-1].startswith(bad):
+        raise ValueError(f"GitHub's list doesn't end at {bad}; is it after {good} on the same line?")
+    return [full_good, *out]
+
+
 def _launch(argv: list[str]) -> None:
     """Spawn study calls on the DEPLOYED app and return immediately (laptop can disconnect)."""
     import argparse
@@ -496,7 +616,21 @@ def _launch(argv: list[str]) -> None:
     p.add_argument("--ab", metavar="A,B", help="vLLM versions A,B taking turns on one card, e.g. 0.35.0,0.35.0; "
                    "an arm may carry flags: '0.14.0,0.14.0 --no-async-scheduling'")
     p.add_argument("--sweep", metavar="V1,V2,...", help="several vLLM versions taking turns on one card")
+    p.add_argument("--bisect", metavar="GOOD,BAD", help="vLLM commits: find the one between them where "
+                   "--metric changed, judged at one --load (D67 to D72)")
+    p.add_argument("--metric", default="tpot_mean_ms")
+    p.add_argument("--end-runs", type=int, default=3)
     a = p.parse_args(argv)
+    if a.bisect:
+        good, bad = a.bisect.split(",")
+        commits = _commits_between(good, bad)
+        call = modal.Function.from_name("perfhound-gpu-bench", "bisect_vllm").spawn(
+            a.experiment, commits, a.requests, not a.no_soak, float(a.load), a.metric, a.end_runs)
+        print(f"started bisect {a.experiment}: {len(commits) - 2} commits between {good[:9]} and {bad[:9]}, "
+              f"judged by {a.metric} at {a.load} users: call {call.object_id}")
+        print("Safe to close the laptop. The answer appears in perfhound-results/"
+              f"{a.experiment}-bisect.json when it ends.")
+        return
     if a.sweep:
         versions = a.sweep.split(",")
         call = modal.Function.from_name("perfhound-gpu-bench", "sweep").spawn(

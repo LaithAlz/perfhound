@@ -533,23 +533,10 @@ async def _execute_turns(plan: Plan, arms: list[str], subjects: dict[str, str], 
             url, startup = result if isinstance(result, tuple) else (result, {})
             target = await _target(session, url, plan, subjects[arm])
             starts[arm] += 1
-            metrics = {"switch_s": switch_s} | startup.get("metrics", {})
-            if "ready_s" in startup:
-                metrics["ready_s"] = startup["ready_s"]
-            store.save_run(
-                db.RunRecord(
-                    experiment_id=ids[1], machine_id=ids[0], workload="startup", subject=target.subject,
-                    config={"kind": "server_start", "model": target.model},
-                    env=volatile_env() | {"server": target.info} | turn_env(arm, repeat, position)
-                        # The first start of each version is "cold": nothing it caches on
-                        # disk exists yet. Later starts reuse it.
-                        | {"start_for_arm": starts[arm], "server_log": startup.get("log")}
-                        | startup.get("facts", {}),
-                    repeat_idx=repeat if repeat is not None else -1,
-                    started_at=started, finished_at=datetime.now(timezone.utc), wall_s=switch_s,
-                ),
-                [], metrics,
-            )
+            # The first start of each version is "cold": nothing it caches on disk
+            # exists yet. Later starts reuse it.
+            _save_start(store, ids, target, startup, switch_s, started, repeat,
+                        turn_env(arm, repeat, position) | {"start_for_arm": starts[arm]})
             return target, switch_s
 
         soak_env: dict = {}
@@ -581,6 +568,136 @@ async def _execute_turns(plan: Plan, arms: list[str], subjects: dict[str, str], 
             if after_round is not None and after_round(out):
                 break
     return out
+
+
+def _save_start(store, ids, target: _Target, startup: dict, switch_s: float, started: datetime,
+                repeat: int | None, env: dict) -> None:
+    """Save one server start as a run of its own, workload "startup" (D61)."""
+    metrics = {"switch_s": switch_s} | startup.get("metrics", {})
+    if "ready_s" in startup:
+        metrics["ready_s"] = startup["ready_s"]
+    store.save_run(
+        db.RunRecord(
+            experiment_id=ids[1], machine_id=ids[0], workload="startup", subject=target.subject,
+            config={"kind": "server_start", "model": target.model},
+            env=volatile_env() | {"server": target.info} | env | {"server_log": startup.get("log")}
+                | startup.get("facts", {}),
+            repeat_idx=repeat if repeat is not None else -1,
+            started_at=started, finished_at=datetime.now(timezone.utc), wall_s=switch_s,
+        ),
+        [], metrics,
+    )
+
+
+def execute_bisect(plan: Plan, commits: list[str], switch, metric: str = "tpot_mean_ms",
+                   end_runs: int = 3, confirm_load: float | None = 4.0, confirm_runs: int = 3,
+                   log=print, store=None):
+    """Find the commit where `metric` changed, all on this one card (D67 to D72).
+
+    commits are oldest first: commits[0] is known old-style, commits[-1] new-style.
+    switch(commit) stops whatever server runs, installs and starts that commit, and
+    returns (url, startup) like the sweep's switch, or None when the commit has no
+    package. Each commit gets ONE server start, then runs back to back at the plan's
+    single load point until the labeller is sure (D71).
+
+    Order: warm the card up on the old end, measure both ends (end_runs each), check
+    they are clearly different, then search. Once found, the culprit and the commit
+    before it get confirm_runs runs at confirm_load users (D70), for `perfhound
+    compare`. A plain function, not async: the search asks one question at a time, and
+    each measurement runs its own short event loop. (Tests run it in a thread.)
+    """
+    from perfhound.bisect import SKIP, UNCLEAR, bisect, check_ends, label_until_clear
+
+    if len(plan.load_points) != 1:
+        raise ValueError("a bisect judges at one load point; pass a single --load value")
+    point = plan.load_points[0]
+    ensure_quiet(plan, machine_info())
+    failed_starts = 0
+    runs_done = 0
+
+    with _default_store(store) as store:
+        ids = (store.machine(machine_info()), store.experiment(plan.experiment, "bisect"))
+        soak_env: dict = {}
+
+        def start(commit: str, role: str) -> str | None:
+            """Switch to commit; save the start; the URL, or None if it can't be tested."""
+            nonlocal failed_starts
+            started = datetime.now(timezone.utc)
+            t0 = time.monotonic()
+            try:
+                result = switch(commit)
+            except RuntimeError as e:  # a commit whose server won't start is untestable...
+                if role != "step":
+                    raise  # ...but the two ends must work
+                failed_starts += 1
+                log(f"  {commit[:9]}: server did not start, skipping it ({str(e).splitlines()[0]})")
+                if failed_starts >= 3:  # three in a row is the setup, not the commits
+                    raise
+                return None
+            if result is None:
+                if role != "step":
+                    raise ValueError(f"end commit {commit} has no package")
+                log(f"  {commit[:9]}: no package, skipping it")
+                return None
+            failed_starts = 0
+            url, startup = result
+
+            async def save():
+                async with make_session() as session:
+                    target = await _target(session, url, plan, f"vllm@{commit[:9]}")
+                    _save_start(store, ids, target, startup, time.monotonic() - t0, started, None,
+                                {"bisect_commit": commit, "bisect_role": role})
+            asyncio.run(save())
+            return url
+
+        def measure(commit: str, url: str, role: str, at: float = point) -> float:
+            async def one():
+                nonlocal runs_done
+                async with make_session() as session:
+                    target = await _target(session, url, plan, f"vllm@{commit[:9]}")
+                    runs_done += 1
+                    _, metrics = await _run_once(
+                        session, store, plan, target, at, runs_done, ids,
+                        extra_env=soak_env | {"bisect_commit": commit, "bisect_role": role}, log=log)
+                    return metrics[metric]
+            return asyncio.run(one())
+
+        # 1. Warm up on the old end, then measure both ends on this card (D69).
+        url = start(commits[0], "old_end")
+        if plan.soak:
+            async def soak():
+                async with make_session() as session:
+                    target = await _target(session, url, plan, f"vllm@{commits[0][:9]}")
+                    return await _soak(session, store, plan, target, ids[0], log)
+            soak_env = asyncio.run(soak())
+        old_end = [measure(commits[0], url, "old_end") for _ in range(end_runs)]
+        url = start(commits[-1], "new_end")
+        new_end = [measure(commits[-1], url, "new_end") for _ in range(end_runs)]
+        log(f"ends: old {sum(old_end) / len(old_end):.3f}, new {sum(new_end) / len(new_end):.3f} ({metric})")
+        check_ends(old_end, new_end)
+
+        # 2. The search (D67): each step is one start, then runs until the label is clear.
+        def label(commit: str) -> str:
+            url = start(commit, "step")
+            if url is None:
+                return SKIP
+            log(f"step: {commit[:9]}")
+            result = label_until_clear(lambda: measure(commit, url, "step"), old_end, new_end, log=log)
+            return SKIP if result.label == UNCLEAR else result.label
+
+        result = bisect(commits, label)
+        log(f"culprit: {', '.join(c[:9] for c in result.culprits)} after {len(result.tested)} tests")
+
+        # 3. Confirm at another load: the culprit and the commit before it (D70).
+        if confirm_load is not None and result.found:
+            before = commits[commits.index(result.found) - 1]
+            for commit, role in ((before, "confirm_before"), (result.found, "confirm_culprit")):
+                url = start(commit, role)
+                if url is not None:
+                    for _ in range(confirm_runs):
+                        measure(commit, url, role, at=confirm_load)
+        result.ends = {"old": old_end, "new": new_end}
+    return result
 
 
 def plan_dict(plan: Plan) -> dict:
