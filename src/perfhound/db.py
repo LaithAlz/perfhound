@@ -104,24 +104,7 @@ def save_inference_run(
 ) -> int:
     """Store one run, its raw requests and its summary metrics atomically."""
     with conn.transaction():
-        run_id = conn.execute(
-            "INSERT INTO runs (experiment_id, machine_id, workload, subject, config, config_key,"
-            " env, repeat_idx, started_at, finished_at, wall_s)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
-            (
-                run.experiment_id,
-                run.machine_id,
-                run.workload,
-                run.subject,
-                Jsonb(run.config),
-                stable_hash(run.config),
-                Jsonb(run.env),
-                run.repeat_idx,
-                run.started_at,
-                run.finished_at,
-                run.wall_s,
-            ),
-        ).fetchone()[0]
+        run_id = _insert_run(conn, run)
         with conn.cursor() as cur:
             cur.executemany(
                 "INSERT INTO inference_requests (run_id, idx, warmup, scheduled_offset_ms,"
@@ -145,8 +128,62 @@ def save_inference_run(
                     for r in requests
                 ],
             )
-            cur.executemany(
-                "INSERT INTO run_metrics (run_id, name, value) VALUES (%s, %s, %s)",
-                [(run_id, name, value) for name, value in metrics.items()],
-            )
+        _insert_metrics(conn, run_id, metrics)
     return run_id
+
+
+def _insert_run(conn: psycopg.Connection, run: RunRecord) -> int:
+    return conn.execute(
+        "INSERT INTO runs (experiment_id, machine_id, workload, subject, config, config_key,"
+        " env, repeat_idx, started_at, finished_at, wall_s)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        (
+            run.experiment_id,
+            run.machine_id,
+            run.workload,
+            run.subject,
+            Jsonb(run.config),
+            stable_hash(run.config),
+            Jsonb(run.env),
+            run.repeat_idx,
+            run.started_at,
+            run.finished_at,
+            run.wall_s,
+        ),
+    ).fetchone()[0]
+
+
+def _insert_metrics(conn: psycopg.Connection, run_id: int, metrics: dict[str, float]) -> None:
+    with conn.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO run_metrics (run_id, name, value) VALUES (%s, %s, %s)",
+            [(run_id, name, value) for name, value in metrics.items()],
+        )
+
+
+def save_game_run(conn: psycopg.Connection, run: RunRecord, log: Any, metrics: dict[str, float]) -> int:
+    """Store one game capture (D80): the run, its raw frame times and its summary metrics, atomically."""
+    with conn.transaction():
+        run_id = _insert_run(conn, run)
+        conn.execute(
+            "INSERT INTO game_frames (run_id, tool, frame_ms, display_ms, dropped) VALUES (%s, %s, %s, %s, %s)",
+            (
+                run_id,
+                log.tool,
+                [float(v) for v in log.frame_ms],
+                None if log.display_ms is None else [float(v) for v in log.display_ms],
+                log.dropped,
+            ),
+        )
+        _insert_metrics(conn, run_id, metrics)
+    return run_id
+
+
+def load_game_frames(conn: psycopg.Connection, run_id: int) -> tuple[list[float], list[float] | None, int]:
+    """The raw frame times of one stored capture: (frame_ms, display_ms, dropped)."""
+    row = conn.execute(
+        "SELECT frame_ms, display_ms, dropped FROM game_frames WHERE run_id = %s", (run_id,)
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"run {run_id} has no stored frames")
+    return row[0], row[1], row[2]

@@ -75,3 +75,19 @@ def frame_metrics(frame_ms) -> dict[str, float]:
         worst = np.sort(ms)[-math.ceil(ms.size * share):]  # the slowest share of frames, at least one
         out[f"{name}_avg_fps"] = 1000 / float(worst.mean())
     return out
+
+
+def capture_metrics(frame_ms, display_ms=None, dropped: int = 0) -> dict[str, float]:
+    """frame_metrics on the frames made, plus what the screen showed when known (D79).
+
+    The shown-frame numbers get a display_ prefix: display_avg_fps, display_low1_pct_fps...
+    dropped_pct is the share of frames made but never shown.
+    """
+    out = frame_metrics(frame_ms)
+    if display_ms is not None and len(display_ms) >= 2:
+        shown = frame_metrics(display_ms)
+        for name in ("avg_fps", "low1_pct_fps", "low1_avg_fps", "low01_pct_fps", "low01_avg_fps"):
+            if name in shown:
+                out[f"display_{name}"] = shown[name]
+        out["dropped_pct"] = dropped / len(frame_ms) * 100
+    return out

@@ -152,6 +152,19 @@ def cmd_report(args: argparse.Namespace) -> None:
         print(report(conn, args.experiment, args.arms.split(",") if args.arms else None, args.metric))
 
 
+def cmd_import_capture(args: argparse.Namespace) -> None:
+    from perfhound.games import import_capture
+
+    settings = dict(pair.split("=", 1) for pair in args.setting)
+    with db.connect() as conn:
+        for repeat, path in enumerate(args.files):
+            run_id, log, m = import_capture(conn, path, args.experiment, args.game, args.app, settings, repeat)
+            shown = f", shown {m['display_avg_fps']:.1f} fps ({log.dropped} dropped)" if "display_avg_fps" in m else ""
+            low = f", 1% low {m['low1_avg_fps']:.1f} fps" if "low1_avg_fps" in m else ", too few frames for lows"
+            print(f"run {run_id}: {path}  {log.tool}, {int(m['frames'])} frames, {m['avg_fps']:.1f} fps{low}, "
+                  f"{int(m['stutter_count'])} stutters{shown}")
+
+
 def cmd_mock(args: argparse.Namespace) -> None:
     from perfhound.mockserver import serve
 
@@ -201,6 +214,15 @@ def main(argv: list[str] | None = None) -> None:
     rep.add_argument("--arms", help="sweep/A/B: arms in this order, comma-separated (default: by version)")
     rep.add_argument("--metric", help="sweep/A/B: the measure listed first; bisect: the measure that judged it")
     rep.set_defaults(func=cmd_report)
+
+    cap = sub.add_parser("import-capture", help="store game capture CSVs (PresentMon, FrameView, MangoHud)")
+    cap.add_argument("files", nargs="+", help="capture files; several = repeats of the same test")
+    cap.add_argument("--experiment", required=True, help="e.g. games-sample-v1")
+    cap.add_argument("--game", help="the game's name (default: the application named in the file)")
+    cap.add_argument("--app", help="when a file holds several applications, the one to read")
+    cap.add_argument("--setting", action="append", default=[], metavar="KEY=VALUE",
+                     help="a chosen setting, e.g. --setting preset=high (repeatable)")
+    cap.set_defaults(func=cmd_import_capture)
 
     mock = sub.add_parser("mock-server", help="fake streaming server with known latencies")
     mock.add_argument("--port", type=int, default=8099)
