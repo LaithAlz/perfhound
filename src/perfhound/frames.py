@@ -1,0 +1,56 @@
+"""Game frame times into the numbers game performance is judged by (Week 6).
+
+Input: how long each frame took, in milliseconds, in the order they were drawn.
+Output: summary metrics for the long metrics table (D20), so A/Bs, sweeps,
+run-until-clear and bisects work on games with no new statistics code.
+
+Three traps this file avoids:
+
+  * Average fps is frames divided by total time, NOT the average of each frame's fps.
+    Frames 10 ms and 30 ms: 2 frames in 40 ms is 50 fps; averaging 100 fps and 33 fps
+    gives 67 fps, which overstates it because fast frames are counted as often as slow
+    ones even though they take less of the time.
+  * "1% low" means two different things in different tools (D76), so both are stored,
+    named exactly:
+      low1_pct_fps  from the 99th percentile frame time: the time 99% of frames beat.
+      low1_avg_fps  from the average of the slowest 1% of frames.
+    Likewise low01_* for 0.1%. Both are turned into fps as 1000 / milliseconds, the
+    same frames-over-time rule as the average.
+  * Few frames make the worst 1% meaningless: 100 frames have one "worst 1%" frame.
+    MIN_FRAMES_FOR[...] says how many frames each low needs before it is reported.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+# At least 10 frames inside the slowest slice, or the "low" is one or two frames' luck.
+MIN_FRAMES_FOR = {"low1": 1_000, "low01": 10_000}
+
+
+def frame_metrics(frame_ms) -> dict[str, float]:
+    """Summary metrics of one capture. Lows are left out when there are too few frames."""
+    ms = np.asarray(frame_ms, dtype=float)
+    if ms.size < 2:
+        raise ValueError("need at least 2 frames")
+    if (ms <= 0).any() or not np.isfinite(ms).all():
+        raise ValueError("frame times must be positive, finite milliseconds")
+
+    out = {
+        "frames": float(ms.size),
+        "duration_s": float(ms.sum() / 1000),
+        "avg_fps": float(ms.size / ms.sum() * 1000),  # frames over time, not mean of per-frame fps
+        "frametime_mean_ms": float(ms.mean()),
+        "frametime_p50_ms": float(np.percentile(ms, 50)),
+        "frametime_p99_ms": float(np.percentile(ms, 99)),
+        "frametime_max_ms": float(ms.max()),
+    }
+    for name, share in (("low1", 0.01), ("low01", 0.001)):
+        if ms.size < MIN_FRAMES_FOR[name]:
+            continue
+        out[f"{name}_pct_fps"] = 1000 / float(np.percentile(ms, 100 * (1 - share)))
+        worst = np.sort(ms)[-math.ceil(ms.size * share):]  # the slowest share of frames, at least one
+        out[f"{name}_avg_fps"] = 1000 / float(worst.mean())
+    return out
