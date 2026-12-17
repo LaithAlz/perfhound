@@ -2,7 +2,7 @@
 
 import pytest
 
-from perfhound.frames import MIN_FRAMES_FOR, frame_metrics
+from perfhound.frames import MIN_FRAMES_FOR, frame_metrics, stutters
 
 
 def test_average_fps_is_frames_over_time_not_the_average_of_each_frames_fps():
@@ -41,3 +41,36 @@ def test_lows_are_left_out_when_there_are_too_few_frames():
 def test_rejects_impossible_frame_times(bad):
     with pytest.raises(ValueError):
         frame_metrics(bad)
+
+
+# ------------------------------------------------------------------ stutter (D77)
+
+def test_finds_planted_stutters_at_their_exact_frames():
+    frames = [10.0] * 200
+    for at, ms in ((50, 25.0), (120, 48.0), (121, 30.0)):  # 121 follows a stutter: still counts
+        frames[at] = ms
+    assert list(stutters(frames)) == [50, 120, 121]
+    m = frame_metrics(frames)
+    assert m["stutter_count"] == 3
+    assert m["stutter_time_pct"] == pytest.approx((25 + 48 + 30) / sum(frames) * 100)
+
+
+def test_the_bar_moves_with_the_frame_rate():
+    slow_game = [33.3] * 100
+    slow_game[60] = 60.0  # under 2 x 33.3 = 66.6 ms: a slow frame, not a stutter
+    slow_game[80] = 70.0  # over it: a stutter
+    assert list(stutters(slow_game)) == [80]
+
+
+def test_a_heavier_scene_is_not_a_stream_of_stutters():
+    frames = [8.0] * 100 + [18.0] * 100  # smooth, just a heavier scene from frame 100
+    assert list(stutters(frames)) == [100, 101, 102, 103, 104, 105, 106, 107, 108, 109]
+    # Only until the heavier frames are most of the window: the median catches up after
+    # 10 frames (half of 20), then nothing counts. A whole-capture median would flag all
+    # 100 frames as stutters, every one of them.
+
+
+def test_the_first_frames_are_not_judged():
+    frames = [10.0] * 30
+    frames[5] = 100.0  # nothing before it to compare with
+    assert list(stutters(frames)) == []

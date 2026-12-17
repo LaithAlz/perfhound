@@ -18,6 +18,11 @@ Three traps this file avoids:
     same frames-over-time rule as the average.
   * Few frames make the worst 1% meaningless: 100 frames have one "worst 1%" frame.
     MIN_FRAMES_FOR[...] says how many frames each low needs before it is reported.
+
+Stutter (D77): a frame more than STUTTER_RATIO times the median of the STUTTER_WINDOW
+frames before it, so it means "a sudden jump against what came just before" at any
+frame rate. The median, not the average, so one stutter doesn't raise the bar for the
+next. The first STUTTER_WINDOW frames have nothing before them and are not judged.
 """
 
 from __future__ import annotations
@@ -28,6 +33,18 @@ import numpy as np
 
 # At least 10 frames inside the slowest slice, or the "low" is one or two frames' luck.
 MIN_FRAMES_FOR = {"low1": 1_000, "low01": 10_000}
+STUTTER_WINDOW = 20
+STUTTER_RATIO = 2.0
+
+
+def stutters(frame_ms, window: int = STUTTER_WINDOW, ratio: float = STUTTER_RATIO) -> np.ndarray:
+    """Positions of the frames that are stutters (D77)."""
+    ms = np.asarray(frame_ms, dtype=float)
+    if ms.size <= window:
+        return np.array([], dtype=int)
+    before = np.lib.stride_tricks.sliding_window_view(ms[:-1], window)  # row j = the window before frame j + window
+    judged = ms[window:]
+    return np.flatnonzero(judged > ratio * np.median(before, axis=1)) + window
 
 
 def frame_metrics(frame_ms) -> dict[str, float]:
@@ -47,6 +64,10 @@ def frame_metrics(frame_ms) -> dict[str, float]:
         "frametime_p99_ms": float(np.percentile(ms, 99)),
         "frametime_max_ms": float(ms.max()),
     }
+    hitches = stutters(ms)
+    out["stutter_count"] = float(hitches.size)
+    out["stutters_per_min"] = float(hitches.size / (ms.sum() / 60_000))
+    out["stutter_time_pct"] = float(ms[hitches].sum() / ms.sum() * 100)  # share of the time spent in them
     for name, share in (("low1", 0.01), ("low01", 0.001)):
         if ms.size < MIN_FRAMES_FOR[name]:
             continue
