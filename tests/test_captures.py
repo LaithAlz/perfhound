@@ -21,7 +21,7 @@ def test_frameview_keeps_both_clocks_and_counts_dropped(tmp_path):
     log = read_capture(p)
     assert log.tool == "presentmon1" and log.app == "game.exe"
     assert list(log.frame_ms) == [10.0, 10.0, 10.0]
-    assert list(log.display_ms) == [16.7, 16.6]
+    np.testing.assert_array_equal(log.display_ms, [16.7, np.nan, 16.6])  # lined up with the frames
     assert log.dropped == 1
 
 
@@ -35,7 +35,8 @@ def test_presentmon2_marks_dropped_frames_with_na(tmp_path):
     )
     log = read_capture(p)
     assert log.tool == "presentmon2"
-    assert list(log.display_ms) == [16.7, 16.7] and log.dropped == 1
+    np.testing.assert_array_equal(log.display_ms, [16.7, np.nan, 16.7])
+    assert log.dropped == 1
 
 
 def test_presentmon_without_display_column(tmp_path):

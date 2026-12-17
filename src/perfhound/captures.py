@@ -2,8 +2,9 @@
 
 Two clocks (D79): the time between presents (the game finishing frames) is the main
 frame time, since every tool records it. The time between frames shown on screen is
-kept as well when the tool records it; frames that were made but never shown are
-counted as dropped.
+kept as well when the tool records it, one value per frame lined up with the frame
+times, and NaN for a frame that was made but never shown (dropped). Lined up, so cutting
+off the loading screen cuts both lists at the same frame.
 
 What each tool writes (column names are matched ignoring case):
   PresentMon 1, FrameView   MsBetweenPresents, MsBetweenDisplayChange, and Dropped = 1
@@ -35,7 +36,8 @@ import numpy as np
 class FrameLog:
     tool: str  # "presentmon1" (also FrameView), "presentmon2" or "mangohud"
     frame_ms: np.ndarray  # time between presents, one per frame
-    display_ms: np.ndarray | None  # time between frames shown; None if the tool lacks it
+    display_ms: np.ndarray | None  # per frame: time between frames shown, NaN if never shown;
+                                   # None if the tool lacks it
     dropped: int  # frames made but never shown (0 when the tool can't tell)
     app: str | None
     machine: dict = field(default_factory=dict)  # what the file says about the PC: cpu, gpu...
@@ -82,11 +84,12 @@ def read_capture(path: str | Path, app: str | None = None) -> FrameLog:
     if display_col in header:
         shown = [_number(r[display_col]) for _, r in rows]
         if "dropped" in header:
-            gone = [r["dropped"].strip() == "1" for _, r in rows]
+            # A shown frame with no time (the very first can read 0) is treated as not shown.
+            gone = [r["dropped"].strip() == "1" or not (v > 0) for (_, r), v in zip(rows, shown)]
         else:
             gone = [not (v > 0) for v in shown]  # NA or 0 means never shown
-        display_ms = np.array([v for v, g in zip(shown, gone) if not g and v > 0])
-        dropped = sum(gone)
+        display_ms = np.array([math.nan if g else v for v, g in zip(shown, gone)])
+        dropped = int(sum(gone))
 
     apps = {r.get("application") for _, r in rows}
     machine = _machine(lines[:at], rows[0][1])

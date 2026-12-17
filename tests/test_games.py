@@ -39,7 +39,8 @@ def test_a_capture_becomes_a_game_run_with_metrics_and_frames(conn, tmp_path):
 
     frame_ms, display_ms, dropped = db.load_game_frames(conn, run_id)
     assert np.allclose(frame_ms, cap.frame_ms, rtol=1e-6)  # stored as 4-byte floats
-    assert len(display_ms) == 1_845 and dropped == 205
+    assert len(display_ms) == 2_050 and dropped == 205  # raw: all frames, loading included
+    assert sum(np.isnan(display_ms)) == 205  # never-shown frames are NaN, lined up with the frames
 
 
 def test_stored_frames_give_back_the_same_numbers(conn, tmp_path):
@@ -47,7 +48,7 @@ def test_stored_frames_give_back_the_same_numbers(conn, tmp_path):
     cap = generate([Scene(3_000, 8.0)], [Stutter(2_000, 40.0)], seed=6)
     run_id, _, metrics = import_capture(conn, frameview_file(tmp_path, cap.frame_ms), "games-test")
     frame_ms, display_ms, dropped = db.load_game_frames(conn, run_id)
-    again = capture_metrics(np.array(frame_ms), np.array(display_ms), dropped)
+    again = capture_metrics(np.array(frame_ms), np.array(display_ms))
     assert again == pytest.approx(metrics, rel=1e-5)
     assert again["stutter_count"] == 1
 
@@ -70,3 +71,15 @@ def test_a_file_without_an_application_needs_a_game_name(conn, tmp_path):
     p.write_text("fps,frametime\n" + "60,16.7\n" * 5)
     with pytest.raises(ValueError, match="which game"):
         import_capture(conn, p, "games-test")
+
+
+def test_loading_is_left_out_of_the_metrics_but_kept_in_the_frames(conn, tmp_path):
+    cap = generate([Loading(300), Scene(3_000, 10.0)], seed=7)
+    run_id, _, metrics = import_capture(conn, frameview_file(tmp_path, cap.frame_ms, dropped_every=10), "games-test")
+    assert metrics["avg_fps"] == pytest.approx(100, rel=0.01)  # about 63 with loading left in
+    assert metrics["frames"] == 3_000
+    assert metrics["dropped_pct"] == pytest.approx(10.0, abs=0.5)
+    env = conn.execute("SELECT env FROM runs WHERE id = %s", (run_id,)).fetchone()[0]
+    assert env["trim_start_frame"] == 300 and env["trim_settled"] is True
+    frame_ms, _, _ = db.load_game_frames(conn, run_id)
+    assert len(frame_ms) == 3_300  # every frame stored, loading included

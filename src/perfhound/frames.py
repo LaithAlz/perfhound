@@ -77,17 +77,20 @@ def frame_metrics(frame_ms) -> dict[str, float]:
     return out
 
 
-def capture_metrics(frame_ms, display_ms=None, dropped: int = 0) -> dict[str, float]:
+def capture_metrics(frame_ms, display_ms=None) -> dict[str, float]:
     """frame_metrics on the frames made, plus what the screen showed when known (D79).
 
     The shown-frame numbers get a display_ prefix: display_avg_fps, display_low1_pct_fps...
-    dropped_pct is the share of frames made but never shown.
+    display_ms is lined up with frame_ms, NaN for a frame never shown; dropped_pct is
+    the share of frames made but never shown.
     """
     out = frame_metrics(frame_ms)
-    if display_ms is not None and len(display_ms) >= 2:
-        shown = frame_metrics(display_ms)
+    display_ms = None if display_ms is None else np.asarray(display_ms, dtype=float)
+    if display_ms is not None and np.isfinite(display_ms).sum() >= 2:
+        never_shown = np.isnan(display_ms)
+        shown = frame_metrics(display_ms[~never_shown])
         for name in ("avg_fps", "low1_pct_fps", "low1_avg_fps", "low01_pct_fps", "low01_avg_fps"):
             if name in shown:
                 out[f"display_{name}"] = shown[name]
-        out["dropped_pct"] = dropped / len(frame_ms) * 100
+        out["dropped_pct"] = float(never_shown.mean() * 100)
     return out
