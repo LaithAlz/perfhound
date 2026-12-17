@@ -658,7 +658,8 @@ def execute_bisect(plan: Plan, commits: list[str], switch, metric: str = "tpot_m
                     runs_done += 1
                     _, metrics = await _run_once(
                         session, store, plan, target, at, runs_done, ids,
-                        extra_env=soak_env | {"bisect_commit": commit, "bisect_role": role}, log=log)
+                        extra_env=soak_env | {"bisect_commit": commit, "bisect_role": role, "bisect_metric": metric},
+                        log=log)
                     return metrics[metric]
             return asyncio.run(one())
 

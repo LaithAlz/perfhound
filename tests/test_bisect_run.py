@@ -64,7 +64,7 @@ def test_finds_the_culprit_we_planted_around_an_untestable_commit(conn):
 
 
 def test_saves_every_start_and_run_and_confirms_at_4_users(conn):
-    result, calls = _rehearse("bisect-test-saved")
+    _, calls = _rehearse("bisect-test-saved")
     rows = conn.execute(
         "SELECT r.workload, r.env->>'bisect_role', r.config->>'concurrency' FROM runs r "
         "JOIN experiments e ON e.id = r.experiment_id WHERE e.name = 'bisect-test-saved'").fetchall()

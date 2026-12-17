@@ -4,7 +4,17 @@ import math
 
 import pytest
 
-from perfhound.bisect import NEW, OLD, SKIP, bisect
+from perfhound.bisect import (
+    NEW,
+    OLD,
+    SKIP,
+    UNCLEAR,
+    bisect,
+    check_ends,
+    classify,
+    label_until_clear,
+    wheel_url,
+)
 
 
 def fake_label(commits, culprit, untestable=()):
@@ -78,8 +88,6 @@ def test_rejects_a_bad_label_and_a_list_too_short():
 
 # ------------------------------------------------------------------ the labeller
 
-from perfhound.bisect import UNCLEAR, check_ends, classify, label_until_clear  # noqa: E402
-
 OLD_END = [34.97, 34.95, 34.99]  # time per token, ms, on one card (zoom sweep, 0.13.0)
 NEW_END = [34.29, 34.31, 34.27]  # 0.14.0; the halfway line is 34.63
 
@@ -144,7 +152,7 @@ def test_wrong_labels_are_rare_even_on_a_noisy_measure(wobble, max_unclear):
         new_end = list(rng.normal(new_mean, sd, 6))
         truth = rng.choice(["old", "new"])
         mean = old_mean if truth == "old" else new_mean
-        result = label_until_clear(lambda: rng.normal(mean, sd), old_end, new_end, log=lambda m: None)
+        result = label_until_clear(lambda mean=mean: rng.normal(mean, sd), old_end, new_end, log=lambda m: None)
         wrong += result.label not in (truth, UNCLEAR)
         unclear += result.label == UNCLEAR
     assert wrong / trials < 0.01
@@ -152,8 +160,6 @@ def test_wrong_labels_are_rare_even_on_a_noisy_measure(wobble, max_unclear):
 
 
 # ------------------------------------------------------------- per-commit packages
-
-from perfhound.bisect import wheel_url  # noqa: E402
 
 SHA = "11b6af5280d6d6dfb8953af16e67b25f819b3be9"
 PAGE = f"""<html><body>

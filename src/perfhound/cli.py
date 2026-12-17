@@ -145,6 +145,13 @@ def cmd_pull(args: argparse.Namespace) -> None:
     print(f"imported {imported} runs, skipped {skipped} already imported")
 
 
+def cmd_report(args: argparse.Namespace) -> None:
+    from perfhound.report import report
+
+    with db.connect() as conn:
+        print(report(conn, args.experiment, args.arms.split(",") if args.arms else None, args.metric))
+
+
 def cmd_mock(args: argparse.Namespace) -> None:
     from perfhound.mockserver import serve
 
@@ -188,6 +195,12 @@ def main(argv: list[str] | None = None) -> None:
     pull_p = sub.add_parser("pull", help="import run files (e.g. downloaded from Modal) into the database")
     pull_p.add_argument("directory", help="folder of run .json files (searched recursively)")
     pull_p.set_defaults(func=cmd_pull)
+
+    rep = sub.add_parser("report", help="report on a finished sweep, A/B or bisect, from the stored runs")
+    rep.add_argument("experiment", help="e.g. sweep-zoom2-v1, ab-async-0.14-v1, bisect-fix-v1")
+    rep.add_argument("--arms", help="sweep/A/B: arms in this order, comma-separated (default: by version)")
+    rep.add_argument("--metric", help="sweep/A/B: the measure listed first; bisect: the measure that judged it")
+    rep.set_defaults(func=cmd_report)
 
     mock = sub.add_parser("mock-server", help="fake streaming server with known latencies")
     mock.add_argument("--port", type=int, default=8099)
