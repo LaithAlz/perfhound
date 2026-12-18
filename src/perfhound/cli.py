@@ -171,6 +171,13 @@ def cmd_ask(args: argparse.Namespace) -> None:
     print(format_answer(ask(args.question)))
 
 
+def cmd_serve(args: argparse.Namespace) -> None:
+    import uvicorn
+
+    # This machine only: /api/ask spends money, so it is not offered to the network.
+    uvicorn.run("perfhound.api:app", host="127.0.0.1", port=args.port, reload=args.reload)
+
+
 def cmd_mock(args: argparse.Namespace) -> None:
     from perfhound.mockserver import serve
 
@@ -233,6 +240,11 @@ def main(argv: list[str] | None = None) -> None:
     ask_p = sub.add_parser("ask", help="ask a question about the stored results in plain English (Claude Haiku)")
     ask_p.add_argument("question")
     ask_p.set_defaults(func=cmd_ask)
+
+    serve = sub.add_parser("serve", help="the JSON API behind the dashboard, on 127.0.0.1")
+    serve.add_argument("--port", type=int, default=8765)  # 8000 is often taken by other dev servers
+    serve.add_argument("--reload", action="store_true", help="restart when the code changes (development)")
+    serve.set_defaults(func=cmd_serve)
 
     mock = sub.add_parser("mock-server", help="fake streaming server with known latencies")
     mock.add_argument("--port", type=int, default=8099)

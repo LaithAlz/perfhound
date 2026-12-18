@@ -9,3 +9,10 @@ data/
 
 # secrets: the Anthropic API key (D89). Never commit.
 .env
+
+# macOS folder settings
+.DS_Store
+
+# dashboard build output and packages
+dashboard/node_modules/
+dashboard/dist/

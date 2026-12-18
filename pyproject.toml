@@ -7,15 +7,20 @@ requires-python = ">=3.12"
 dependencies = [
     "aiohttp>=3.10",
     "anthropic>=2.22.0",
+    "fastapi>=0.168.3",
     "numpy>=2.0",
     "psycopg[binary]>=3.2",
+    "uvicorn[standard]>=0.58.0",
 ]
 
 [project.scripts]
 perfhound = "perfhound.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8.3"]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=8.3",
+]
 
 [build-system]
 requires = ["hatchling"]

@@ -1,0 +1,37 @@
+/* Small additions on top of Mantine's theme (src/theme.ts). */
+
+/* Small capitals label above a value or section, e.g. "4 USERS". */
+.eyebrow {
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mantine-color-dimmed);
+}
+
+/* A card: slightly lifted from the black page, with a hairline border. */
+.panel {
+  background: #0d0d0d;
+  border: 1px solid #222;
+}
+
+/* Side menu: the active page gets a green bar on its left, not a filled block. */
+.nav-link {
+  border-left: 3px solid transparent;
+  padding-block: 10px;
+}
+.nav-link[data-active] {
+  background: #111 !important;
+  border-left-color: #76b900;
+}
+.nav-link[data-active] .mantine-NavLink-label {
+  color: #fff;
+}
+
+/* Big number in a stat tile. */
+.stat-value {
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
