@@ -1,7 +1,8 @@
-import { AppShell, Box, Group, NavLink, Stack, Text, Title } from "@mantine/core";
+import { AppShell, Group, NavLink, Stack, Text, Title } from "@mantine/core";
 import { NavLink as RouterLink, Navigate, Route, Routes, useLocation } from "react-router-dom";
 
 import { Bisect } from "./pages/Bisect";
+import { Games } from "./pages/Games";
 import { History } from "./pages/History";
 import { GREEN } from "./theme";
 
@@ -9,7 +10,7 @@ import { GREEN } from "./theme";
 const PAGES = [
   { path: "/history", label: "vLLM history", hint: "versions over time", element: <History /> },
   { path: "/bisect", label: "Bisect", hint: "finding the one commit", element: <Bisect /> },
-  { path: "/games", label: "Games", hint: "frame times", element: <Soon what="games" /> },
+  { path: "/games", label: "Games", hint: "frame times", element: <Games /> },
   { path: "/ask", label: "Ask", hint: "questions in plain English", element: <Soon what="ask" /> },
 ];
 
@@ -50,12 +51,10 @@ export function App() {
       </AppShell.Navbar>
 
       <AppShell.Main>
-        <Box maw={1400}>
-          <Routes>
-            {PAGES.map((p) => <Route key={p.path} path={p.path} element={p.element} />)}
-            <Route path="*" element={<Navigate to="/history" replace />} />
-          </Routes>
-        </Box>
+        <Routes>
+          {PAGES.map((p) => <Route key={p.path} path={p.path} element={p.element} />)}
+          <Route path="*" element={<Navigate to="/history" replace />} />
+        </Routes>
       </AppShell.Main>
     </AppShell>
   );

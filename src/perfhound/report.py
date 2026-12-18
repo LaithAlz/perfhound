@@ -289,6 +289,7 @@ class GameReport:
     versus_first: list[tuple[str, list[tuple[str, Comparison]]]]  # (setup, comparisons with setups[0])
     unsettled: list[str]  # captures where auto-trim found no steady gameplay (D81)
     metrics: tuple[str, ...] = GAME_METRICS
+    captures: dict[str, list[Run]] = field(default_factory=dict)  # setup -> the stored captures themselves
 
 
 def _setup(r: Run) -> str:
@@ -309,6 +310,7 @@ def game_report(runs: list[Run], setups: list[str] | None = None, metrics=GAME_M
         gpus={s: next(r.gpu for r in captures if key[r.id] == s) for s in setups},
         versus_first=[(s, compare_runs(grouped[setups[0]], grouped[s], metrics)) for s in setups[1:]],
         unsettled=[r.env.get("source_file", str(r.id)) for r in captures if r.env.get("trim_settled") is False],
+        captures={s: [r for r in captures if key[r.id] == s] for s in setups},
     )
 
 

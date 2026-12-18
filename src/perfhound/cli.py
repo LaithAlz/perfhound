@@ -193,6 +193,21 @@ def cmd_import_capture(args: argparse.Namespace) -> None:
                   f"{int(m['stutter_count'])} stutters{shown}")
 
 
+def cmd_synth_games(args: argparse.Namespace) -> None:
+    from pathlib import Path
+
+    from perfhound.synthetic import answer_key, import_study
+
+    with db.connect() as conn:
+        if conn.execute("SELECT 1 FROM experiments WHERE name = %s", (args.experiment,)).fetchone():
+            raise SystemExit(f"{args.experiment} already exists; pick another name")
+        ids = import_study(conn, Path(args.folder) / args.experiment, args.experiment, args.per_driver, args.seed)
+    key = answer_key()
+    print(f"imported {len(ids)} synthetic captures into {args.experiment} (marked synthetic)")
+    print(f"answer key: driver A {key['avg_fps_A']} fps, driver B {key['avg_fps_B']} fps "
+          f"({key['avg_fps_change_pct']:+.2f}%), stutters per capture {key['stutters_per_capture']}")
+
+
 def cmd_ask(args: argparse.Namespace) -> None:
     from perfhound.ask import ask, format_answer
 
@@ -268,6 +283,13 @@ def main(argv: list[str] | None = None) -> None:
     cap.add_argument("--setting", action="append", default=[], metavar="KEY=VALUE",
                      help="a chosen setting, e.g. --setting preset=high (repeatable)")
     cap.set_defaults(func=cmd_import_capture)
+
+    synth = sub.add_parser("synth-games", help="make a synthetic game study with a known answer (marked synthetic)")
+    synth.add_argument("--experiment", default="games-synthetic-v1")
+    synth.add_argument("--folder", default="data/synthetic", help="where the generated CSV files are written")
+    synth.add_argument("--per-driver", type=int, default=5)
+    synth.add_argument("--seed", type=int, default=0)
+    synth.set_defaults(func=cmd_synth_games)
 
     ask_p = sub.add_parser("ask", help="ask a question about the stored results in plain English (Claude Haiku)")
     ask_p.add_argument("question")

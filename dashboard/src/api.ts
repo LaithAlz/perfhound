@@ -109,6 +109,39 @@ export interface Bisect {
   confirm: (Comparison | null)[];
 }
 
+// One stored game capture (GET /api/games/{name}).
+export interface Capture {
+  run_id: number;
+  source_file: string | null;
+  metrics: Record<string, number>; // avg_fps, low1_avg_fps, stutters_per_min... (gameplay only)
+  trim_start_frame: number | null; // where auto-trim found gameplay starts (D81); null before it existed
+  trim_cut_s: number | null;
+  trim_settled: boolean | null;
+}
+
+export interface GameStudy {
+  experiment: string;
+  synthetic: boolean; // generated captures with a known answer (D101), not real hardware
+  answer_key: { avg_fps_A: number; avg_fps_B: number; avg_fps_change_pct: number; stutters_per_capture: Record<string, number> } | null;
+  metrics: string[];
+  setups: { setup: string; gpu: string; captures: Capture[] }[]; // baseline first
+  versus_first: { setup: string; comparisons: (Comparison | null)[] }[];
+  unsettled: string[];
+}
+
+// Every frame of one capture (GET /api/captures/{run_id}).
+export interface Frames {
+  run_id: number;
+  subject: string;
+  source_file: string | null;
+  frame_ms: number[];
+  display_ms: (number | null)[] | null; // null = never shown
+  dropped: number;
+  trim_start_frame: number;
+  trim_settled: boolean | null;
+  stutters: number[]; // positions in the whole capture
+}
+
 async function get<T>(path: string): Promise<T> {
   const response = await fetch(path);
   if (!response.ok) {
@@ -121,6 +154,8 @@ async function get<T>(path: string): Promise<T> {
 export const api = {
   experiments: () => get<Experiment[]>("/api/experiments"),
   bisect: (name: string) => get<Bisect>(`/api/bisects/${encodeURIComponent(name)}`),
+  game: (name: string) => get<GameStudy>(`/api/games/${encodeURIComponent(name)}`),
+  frames: (runId: number) => get<Frames>(`/api/captures/${runId}`),
   findings: () => get<{ findings: Finding[]; steady: Steady[] }>("/api/findings"),
   sweep: (name: string, metric: string) =>
     get<Sweep>(`/api/sweeps/${encodeURIComponent(name)}?metric=${encodeURIComponent(metric)}`),

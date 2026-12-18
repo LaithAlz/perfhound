@@ -8,6 +8,8 @@
   GET  /api/bisects/{name}       one bisect: each commit tested, its label and position in the
                                  range, the window of suspects after each step, the culprit
   GET  /api/games/{name}         one game study: each setup's captures and comparisons
+  GET  /api/captures/{run_id}    one capture's raw frame times, where auto-trim cut, and its
+                                 stutters (the frame-time trace)
   POST /api/ask                  {"question": ...}: the Haiku agent (costs a fraction of a cent)
 
 Every request reads through the read-only database user (D86), so the API cannot change
@@ -30,6 +32,7 @@ from perfhound import analytics, db
 from perfhound.bisect import narrowing
 from perfhound.changepoint import find_change_points
 from perfhound.compare import HIGHER_IS_BETTER, Comparison, verdict
+from perfhound.frames import stutters
 from perfhound.noise import t_multiplier
 from perfhound.report import TURNS_METRICS, bisect_report, game_report, load_experiment, turns_report
 
@@ -143,13 +146,40 @@ def create_app(connect=analytics.reader_connect, ask_fn=None) -> FastAPI:
     def games(name: str, metric: str | None = None):
         runs = study(name, ("game",))
         rep = game_report(runs, None) if metric is None else game_report(runs, None, (metric,))
+        with connect() as conn:
+            (info,) = conn.execute("SELECT info FROM experiments WHERE name = %s", (name,)).fetchone()
         return {
             "experiment": name,
+            # Generated captures with a known answer (D101): the page shows a badge and the key.
+            "synthetic": bool(info.get("synthetic")), "answer_key": info.get("answer_key"),
             "metrics": list(rep.metrics),
-            "setups": [{"setup": s, "gpu": rep.gpus[s], "captures": rep.runs[s]} for s in rep.setups],
+            "setups": [{"setup": s, "gpu": rep.gpus[s], "captures": [_capture(r) for r in rep.captures[s]]}
+                       for s in rep.setups],
             "versus_first": [{"setup": s, "comparisons": [_comparison(rep.setups[0], s, c, m) for m, c in results]}
                              for s, results in rep.versus_first],
             "unsettled": rep.unsettled,
+        }
+
+    @app.get("/api/captures/{run_id}")
+    def capture(run_id: int):
+        """Every frame of one capture, including the loading and warm-up auto-trim cut (D81),
+        so the trace can show what was left out. Stutters are found on the gameplay only,
+        as in the stored metrics, and returned as positions in the whole capture."""
+        with connect() as conn:
+            try:
+                frame_ms, display_ms, dropped = db.load_game_frames(conn, run_id)
+            except KeyError as e:
+                raise HTTPException(404, str(e)) from e
+            row = conn.execute("SELECT env, subject FROM runs WHERE id = %s", (run_id,)).fetchone()
+        env, subject = row
+        start = env.get("trim_start_frame", 0)  # captures stored before auto-trim kept every frame
+        return {
+            "run_id": run_id, "subject": subject, "source_file": env.get("source_file"),
+            "frame_ms": frame_ms, "dropped": dropped,
+            # A frame never shown is NaN in the database; JSON has no NaN, so it goes as null.
+            "display_ms": None if display_ms is None else [None if math.isnan(v) else v for v in display_ms],
+            "trim_start_frame": start, "trim_settled": env.get("trim_settled"),
+            "stutters": [int(i) + start for i in stutters(frame_ms[start:])],
         }
 
     @app.post("/api/ask")
@@ -187,6 +217,13 @@ def _sweep(name: str, runs, metric: str) -> dict:
             "change_points": _change_points(rep.arms, arms),
         })
     return {"experiment": name, "metric": metric, "gpus": sorted(rep.gpus), "loads": loads}
+
+
+def _capture(r) -> dict:
+    """One stored capture, for the games page: which run it is, its file, its metrics."""
+    return {"run_id": r.id, "source_file": r.env.get("source_file"), "metrics": r.metrics,
+            "trim_start_frame": r.env.get("trim_start_frame"), "trim_cut_s": r.env.get("trim_cut_s"),
+            "trim_settled": r.env.get("trim_settled")}
 
 
 def _mean(values) -> float | None:

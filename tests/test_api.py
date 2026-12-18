@@ -106,3 +106,30 @@ def test_findings_list_every_change_point_with_its_direction(client, sweep):
     assert f["better"] is False  # first token went up: slower
     assert f["step"]["verdict"] == "REAL: worse"
     assert body["steady"] == []  # the other measures were never recorded, so they are skipped, not "steady"
+
+
+def test_a_capture_serves_every_frame_with_the_trim_and_stutters(client, conn, tmp_path):
+    from perfhound.framegen import Loading, Scene, Stutter, generate
+    from perfhound.games import import_capture
+
+    def frameview_file(tmp_path, frame_ms, dropped_every):  # a FrameView CSV, every 10th frame never shown
+        lines = ["Application,GPU,CPU,Dropped,MsBetweenPresents,MsBetweenDisplayChange"]
+        for i, ms in enumerate(frame_ms):
+            gone = i % dropped_every == 0
+            lines.append(f"game.exe,RTX 4070,Ryzen 7,{int(gone)},{float(ms)!r},{0 if gone else 16.7}")
+        (tmp_path / "cap.csv").write_text("\n".join(lines) + "\n")
+        return tmp_path / "cap.csv"
+
+    cap = generate([Loading(300), Scene(3_000, 10.0)], [Stutter(2_000, 60.0)], seed=3)
+    run_id, _, _ = import_capture(conn, frameview_file(tmp_path, cap.frame_ms, dropped_every=10), "games-test")
+
+    (setup,) = client.get("/api/games/games-test").json()["setups"]
+    (c,) = setup["captures"]
+    assert c["run_id"] == run_id and c["source_file"] == "cap.csv" and c["trim_start_frame"] > 250
+
+    body = client.get(f"/api/captures/{run_id}").json()
+    assert len(body["frame_ms"]) == 3_300  # loading included, so the trace can shade it
+    assert abs(body["trim_start_frame"] - 300) <= 30
+    assert body["stutters"] == [2_000]  # where it was planted in the whole capture (not ~1,700 into the gameplay)
+    assert body["display_ms"][0] is None and body["dropped"] == 330  # never shown: null, not NaN
+    assert client.get("/api/captures/999999").status_code == 404
