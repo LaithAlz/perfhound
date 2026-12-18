@@ -62,6 +62,7 @@ export interface Correction {
 
 export interface Finding extends ChangePoint {
   q_value: number; // after correcting for every test the search ran (D104)
+  tiny: boolean; // real, but smaller than the change worth acting on (D106)
   experiment: string;
   metric: string;
   load: number;
@@ -195,7 +196,7 @@ export const api = {
   bisect: (name: string) => get<Bisect>(`/api/bisects/${encodeURIComponent(name)}`),
   game: (name: string) => get<GameStudy>(`/api/games/${encodeURIComponent(name)}`),
   frames: (runId: number) => get<Frames>(`/api/captures/${runId}`),
-  findings: () => get<{ findings: Finding[]; steady: Steady[]; correction: Correction }>("/api/findings"),
+  findings: () => get<{ findings: Finding[]; steady: Steady[]; correction: Correction; matters_pct: number }>("/api/findings"),
   sweep: (name: string, metric: string) =>
     get<Sweep>(`/api/sweeps/${encodeURIComponent(name)}?metric=${encodeURIComponent(metric)}`),
 };

@@ -20,6 +20,7 @@ export function History() {
   const measure = params.get("measure") ?? "all";
   const load = params.get("users") ?? "all";
   const blips = params.get("blips") === "1";
+  const showTiny = params.get("tiny") === "1";
   const open = params.get("open");
 
   const set = (key: string, value: string | null) => {
@@ -32,15 +33,17 @@ export function History() {
   const data = useApi(api.findings, []);
   if (data.loading) return <Loader />;
   if (data.error) return <Alert color="red" title="Could not load the findings">{data.error}</Alert>;
-  const { findings, steady, correction } = data.data!;
+  const { findings, steady, correction, matters_pct } = data.data!;
 
   const keep = (r: Finding | Steady) =>
     (sweep === "all" || r.experiment === sweep) &&
     (measure === "all" || r.metric === measure) &&
     (load === "all" || String(r.load) === load);
-  const lasting = findings.filter((f) => keep(f) && !f.inside_a_version);
+  // Three groups: lasting changes that matter, real but tiny ones (D106), one-run blips.
+  const lasting = findings.filter((f) => keep(f) && !f.inside_a_version && !f.tiny);
+  const tiny = findings.filter((f) => keep(f) && !f.inside_a_version && f.tiny);
   const oneRun = findings.filter((f) => keep(f) && f.inside_a_version);
-  const rows = blips ? [...lasting, ...oneRun] : lasting;
+  const rows = [...lasting, ...(showTiny ? tiny : []), ...(blips ? oneRun : [])];
   const quiet = steady.filter(keep);
 
   const sweeps = [...new Set([...findings, ...steady].map((r) => r.experiment))];
@@ -57,10 +60,11 @@ export function History() {
         </Text>
       </div>
 
-      <SimpleGrid cols={{ base: 2, md: 4 }} spacing="xl">
-        <Stat label="Got worse" value={lasting.filter((f) => !f.better).length} color={CHART.worse} detail="lasting change points" />
-        <Stat label="Got better" value={lasting.filter((f) => f.better).length} color={CHART.better} detail="lasting change points" />
+      <SimpleGrid cols={{ base: 2, md: 5 }} spacing="xl">
+        <Stat label="Got worse" value={lasting.filter((f) => !f.better).length} color={CHART.worse} detail={`lasting, ${matters_pct}% or more`} />
+        <Stat label="Got better" value={lasting.filter((f) => f.better).length} color={CHART.better} detail={`lasting, ${matters_pct}% or more`} />
         <Stat label="Steady" value={quiet.length} detail="series with no change point" />
+        <Stat label="Real but tiny" value={tiny.length} detail={`under ${matters_pct}%, hidden by default`} />
         <Stat label="One-run blips" value={oneRun.length} detail="inside one version, hidden by default" />
       </SimpleGrid>
 
@@ -98,6 +102,13 @@ export function History() {
             onChange={(v) => set("users", v)}
           />
         </Field>
+        <Switch
+          size="md"
+          label={`Show real but tiny (under ${matters_pct}%)`}
+          checked={showTiny}
+          onChange={(e) => set("tiny", e.currentTarget.checked ? "1" : null)}
+          mb={8}
+        />
         <Switch
           size="md"
           label="Show one-run blips"
@@ -190,10 +201,12 @@ function FindingsTable({ rows, open, onOpen }: { rows: Finding[]; open: string |
 function ChangeCell({ f }: { f: Finding }) {
   const strength = Math.min(1, Math.abs(f.change_pct) / 15);
   const rgb = f.better ? "118, 185, 0" : "255, 90, 78";
-  const bg = f.inside_a_version ? undefined : `rgba(${rgb}, ${0.1 + 0.45 * strength})`;
+  // Blips and tiny changes get no shading: real or not, they are not worth acting on.
+  const plain = f.inside_a_version || f.tiny;
+  const bg = plain ? undefined : `rgba(${rgb}, ${0.1 + 0.45 * strength})`;
   return (
-    <Table.Td ta="right" fw={700} style={{ background: bg, color: f.inside_a_version ? undefined : "#fff" }}>
-      {pct(f.change_pct)} <Text span size="sm" fw={500}>{f.better ? "better" : "worse"}</Text>
+    <Table.Td ta="right" fw={700} style={{ background: bg, color: plain ? undefined : "#fff" }}>
+      {pct(f.change_pct)} <Text span size="sm" fw={500}>{f.tiny ? "tiny" : f.better ? "better" : "worse"}</Text>
     </Table.Td>
   );
 }

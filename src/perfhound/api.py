@@ -116,11 +116,12 @@ def create_app(connect=analytics.reader_connect, ask_fn=None) -> FastAPI:
             q_of[p] = min(q_of.get(p, 1.0), qv)  # equal p-values get equal q-values
         for r in rows:
             r["q_value"] = q_of[r["p_value"]]
+            r["tiny"] = abs(r["change_pct"]) < MATTERS_PCT
         rows.sort(key=lambda r: (r["inside_a_version"], -abs(r["change_pct"])))
         correction = {"tests": len(tested), "findings": len(rows),
                       "pass_at_5pct": sum(r["q_value"] < 0.05 for r in rows),
                       "largest_q": max((r["q_value"] for r in rows), default=None)}
-        return {"findings": rows, "steady": steady, "correction": correction}
+        return {"findings": rows, "steady": steady, "correction": correction, "matters_pct": MATTERS_PCT}
 
     @app.get("/api/bisects/{name}")
     def bisect(name: str, metric: str | None = None):
@@ -211,6 +212,11 @@ def create_app(connect=analytics.reader_connect, ask_fn=None) -> FastAPI:
 
 
 # The measures the findings page looks across: time to first token, time per token, throughput.
+# The smallest change worth acting on (D106). Statistics says whether a change is real; this
+# says whether it matters. A judgement, not a measurement: under 1% is below what a user
+# would notice and too small to justify a bisect. Smaller real changes stay listed, apart.
+MATTERS_PCT = 1.0
+
 FINDING_METRICS = ("ttft_mean_ms", "tpot_mean_ms", "output_tok_s")
 
 
@@ -273,7 +279,7 @@ def _change_points(order: list[str], arms: list[dict]) -> list[dict]:
     for a in arms:
         values += a["values"]
         owner += [a["arm"]] * len(a["values"])
-    found = search(values)
+    found = search(values, stretches=True)  # second pass for short bumps (D107)
     out = []
     for cp in found.points:
         out.append({"arm": owner[cp.index], "after_arm": owner[cp.index - 1], "before_mean": cp.before_mean,

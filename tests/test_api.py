@@ -105,6 +105,8 @@ def test_findings_list_every_change_point_with_its_direction(client, sweep):
     assert (f["after_arm"], f["arm"], f["inside_a_version"]) == ("0.13.0", "0.14.0", False)
     assert f["better"] is False  # first token went up: slower
     assert f["step"]["verdict"] == "REAL: worse"
+    assert f["tiny"] is False and body["matters_pct"] == 1.0  # a big change is not "tiny" (D106)
+    assert body["correction"]["tests"] >= 1 and 0 <= f["q_value"] <= 1  # corrected for many tests (D104)
     assert body["steady"] == []  # the other measures were never recorded, so they are skipped, not "steady"
 
 

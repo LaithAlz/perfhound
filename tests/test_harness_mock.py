@@ -70,7 +70,11 @@ def test_closed_loop_hides_overload_open_loop_shows_it():
     closed, opened = asyncio.run(go())
     closed_p99 = summarize(closed.results, closed.wall_s)["e2e_p99_ms"]
     open_p99 = summarize(opened.results, opened.wall_s)["e2e_p99_ms"]
-    assert closed_p99 < 60
+    # One request takes about 28 ms (10 ms + 9 gaps of 2 ms). The closed-loop bound is loose
+    # because a busy laptop (the full suite runs heavy tests alongside) adds delay; it only
+    # guards against the queue leaking into closed mode. The real claim is the ratio: open
+    # mode's queue makes p99 many times worse (about 17x when quiet).
+    assert closed_p99 < 120, closed_p99
     assert open_p99 > 3 * closed_p99, (closed_p99, open_p99)
 
 

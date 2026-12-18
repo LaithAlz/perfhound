@@ -18,6 +18,18 @@ changes in spread.
    If rarely (under 1% of shuffles), the change point is real.
 4. If real, repeat on the part before and the part after, to find more change points.
 
+Bumps (D107): one cut cannot see a short stretch that goes up and comes back down (0.20.0
+in the coarse sweep: 219, 252, 218 ms), because either side of any cut mixes the bump
+with normal values. So the history search can also try every stretch against everything
+outside it: circular binary segmentation (Olshen, Venkatraman, Lucito and Wigler,
+Biostatistics 2004, built to find short raised stretches in DNA copy-number data).
+It runs as a second pass, only on a segment where single cuts found nothing, and only
+over stretches with both edges inside. Run first, it cost power: luck gets about 200
+stretches to try per shuffle instead of about 19 cuts, so its best score rises, and the
+0.14.0 regression's p went from 0.0025 to 0.017 (the look-elsewhere effect). As a second
+pass, every step keeps the p-value it had, and each bump test is one more test counted
+in the correction. The game trim keeps single cuts: a loading screen is a step.
+
 Detected change points are SUSPECTS, not verdicts. Each check is another chance for luck
 to fool us (about 1 in 100 per segment checked), so over a long history the occasional
 fluke is expected. Before anyone is alerted, a suspect is confirmed by rerunning the
@@ -100,6 +112,33 @@ def _max_scores(rows: np.ndarray, min_segment: int) -> np.ndarray:
     return np.nan_to_num(t, nan=0.0, posinf=1e12).max(axis=1)
 
 
+def _stretches(n: int, min_segment: int) -> tuple[np.ndarray, np.ndarray]:
+    """Every bump x[i:j] that can be tested against the rest: both edges inside, and the
+    stretch and both pieces outside it have at least min_segment values. (A stretch that
+    reaches an end is a single cut, already tested by the first pass.)"""
+    i, j = np.triu_indices(n + 1, k=min_segment)
+    ok = (i >= min_segment) & (n - j >= min_segment)
+    return i[ok], j[ok]
+
+
+def _stretch_scores(rows: np.ndarray, i: np.ndarray, j: np.ndarray) -> np.ndarray:
+    """t-score of each stretch against everything outside it, for each row (m rows x pairs)."""
+    n = rows.shape[1]
+    zeros = np.zeros((rows.shape[0], 1))
+    csum = np.concatenate((zeros, np.cumsum(rows, axis=1)), axis=1)
+    csq = np.concatenate((zeros, np.cumsum(rows * rows, axis=1)), axis=1)
+    n_in = j - i
+    n_out = n - n_in
+    sum_in, sq_in = csum[:, j] - csum[:, i], csq[:, j] - csq[:, i]
+    sum_out, sq_out = csum[:, [n]] - sum_in, csq[:, [n]] - sq_in
+    mean_in, mean_out = sum_in / n_in, sum_out / n_out
+    within = (sq_in - n_in * mean_in**2) + (sq_out - n_out * mean_out**2)
+    se = np.sqrt(np.maximum(within, 0.0) / (n - 2) * (1 / n_in + 1 / n_out))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.abs(mean_in - mean_out) / se
+    return np.nan_to_num(t, nan=0.0, posinf=1e12)
+
+
 def _best_split(x: np.ndarray, rng: np.random.Generator, min_segment: int, shuffles: int):
     scores = split_scores(x, min_segment)
     best = int(scores.argmax())
@@ -110,7 +149,25 @@ def _best_split(x: np.ndarray, rng: np.random.Generator, min_segment: int, shuff
         rows = rng.permuted(np.tile(x, (min(BATCH, shuffles - done), 1)), axis=1)
         lucky += int((_max_scores(rows, min_segment) >= scores[best]).sum())
     p_value = (lucky + 1) / (shuffles + 1)
-    return best, p_value
+    return (best,), p_value
+
+
+def _best_stretch(x: np.ndarray, rng: np.random.Generator, min_segment: int, shuffles: int):
+    """Like _best_split, but over every bump: returns its two edges and the p-value."""
+    i, j = _stretches(len(x), min_segment)
+    if i.size == 0:
+        return None
+    scores = _stretch_scores(x[None, :], i, j)[0]
+    best = int(scores.argmax())
+    if scores[best] == 0:
+        return None
+    batch = max(1, min(BATCH, 4_000_000 // i.size))  # bound memory: rows x stretches
+    lucky = 0
+    for done in range(0, shuffles, batch):
+        rows = rng.permuted(np.tile(x, (min(batch, shuffles - done), 1)), axis=1)
+        lucky += int((_stretch_scores(rows, i, j).max(axis=1) >= scores[best]).sum())
+    p_value = (lucky + 1) / (shuffles + 1)
+    return (int(i[best]), int(j[best])), p_value
 
 
 @dataclass
@@ -125,9 +182,10 @@ def find_change_points(
     alpha: float = ALPHA,
     shuffles: int = SHUFFLES,
     seed: int = 0,
+    stretches: bool = False,
 ) -> list[ChangePoint]:
     """All change points in a history, in order. values = one number per version."""
-    return search(values, min_segment, alpha, shuffles, seed).points
+    return search(values, min_segment, alpha, shuffles, seed, stretches).points
 
 
 def search(
@@ -136,9 +194,11 @@ def search(
     alpha: float = ALPHA,
     shuffles: int = SHUFFLES,
     seed: int = 0,
+    stretches: bool = False,
 ) -> Search:
     """find_change_points, plus the p-value of every test it ran. Each segment checked is
-    one more chance for luck, so a fair correction counts the tests that found nothing too."""
+    one more chance for luck, so a fair correction counts the tests that found nothing too.
+    stretches=True adds a second pass for bumps where single cuts found nothing (D107)."""
     x = np.asarray(values, dtype=float)
     rng = np.random.default_rng(seed)
     found: list[int] = []
@@ -148,17 +208,24 @@ def search(
     segments = [(0, len(x))]
     while segments:
         start, end = segments.pop()
-        result = _best_split(x[start:end], rng, min_segment, shuffles)
-        if result is None:
+        cuts = None
+        for test in (_best_split, _best_stretch) if stretches else (_best_split,):
+            result = test(x[start:end], rng, min_segment, shuffles)
+            if result is None:
+                continue
+            tested.append(result[1])
+            if result[1] < alpha:
+                cuts, p = result
+                break
+        if cuts is None:
             continue
-        split, p = result
-        tested.append(p)
-        if p >= alpha:
-            continue
-        cp = start + split
-        found.append(cp)
-        p_values[cp] = p
-        segments += [(start, cp), (cp, end)]
+        # A bump gives two change points (up, then back down) from one test.
+        cps = [start + c for c in cuts]
+        for cp in cps:
+            found.append(cp)
+            p_values[cp] = p
+        bounds = [start, *cps, end]
+        segments += list(zip(bounds, bounds[1:]))
 
     # Describe each change by the levels between its neighbouring change points.
     found.sort()

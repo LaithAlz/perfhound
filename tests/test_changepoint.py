@@ -74,3 +74,33 @@ def test_search_counts_every_test_including_the_ones_that_find_nothing():
     step = search(np.r_[np.random.default_rng(4).normal(100, 2, 12), np.random.default_rng(5).normal(110, 2, 12)])
     assert len(step.points) == 1 and len(step.tested) == 3  # the whole, then each side
     assert step.points[0].p_value == pytest.approx(1 / 10_000)  # 9,999 shuffles: floor is 1 in 10,000
+
+
+# Bumps (D107): a short stretch that goes up and comes back down.
+
+def test_one_cut_misses_a_short_bump_and_stretches_find_both_edges():
+    # A 15% slower version between normal ones, 5 runs each.
+    x = _history([(10, 220), (5, 253), (10, 220)], seed=1, cv=0.01)
+    assert find_change_points(x) == []  # the blind spot, kept as a record of why
+    idx = [cp.index for cp in find_change_points(x, stretches=True)]
+    assert idx == [10, 15]
+
+
+def test_stretches_still_find_a_plain_step():
+    x = _history([(30, 140), (30, 126)])
+    cps = find_change_points(x, stretches=True)
+    assert len(cps) == 1 and abs(cps[0].index - 30) <= 1
+
+
+def test_stretches_keep_the_false_alarm_rate_low():
+    flagged = sum(
+        bool(find_change_points(_history([(60, 140)], seed=s), shuffles=199, seed=s, stretches=True))
+        for s in range(100)
+    )
+    assert flagged <= 5  # the shuffle test scores shuffles the same way, so still about 1 in 100
+
+
+def test_stretches_never_split_off_one_weird_value():
+    x = _history([(60, 140)], seed=4)
+    x[30] = 100
+    assert find_change_points(x, stretches=True) == []
