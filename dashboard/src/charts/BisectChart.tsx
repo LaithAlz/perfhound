@@ -27,19 +27,19 @@ export function BisectChart({ data, unit, better, zoom }: {
   // The two ends sit at the edges of the range; the steps at their own positions.
   const measured = data.tested.filter((t) => (t.role === "step" || t.role.endsWith("_end")) && t.position !== null);
   const style = (label: string | null, role: string) =>
-    role === "old_end" || label === "old" ? OLD_COLOR : role === "new_end" || label === "new" ? NEW_COLOR : "#6a6a6a";
+    role === "old_end" || label === "old" ? OLD_COLOR : role === "new_end" || label === "new" ? NEW_COLOR : CHART.muted;
   const name = (t: (typeof measured)[number]) =>
     t.role === "old_end" ? "known old end" : t.role === "new_end" ? "known new end" : `step ${t.step}: ${t.label}`;
 
   const option: EChartsOption = {
     backgroundColor: "transparent",
-    textStyle: { fontFamily: "Barlow", color: CHART.text, fontSize: 14 },
+    textStyle: { fontFamily: "Barlow", color: CHART.text, fontSize: 16 },
     grid: { left: 70, right: 40, top: 48, bottom: 90 },
     tooltip: {
       trigger: "item",
-      backgroundColor: "#111",
-      borderColor: "#333",
-      textStyle: { color: CHART.strong, fontFamily: "Barlow", fontSize: 15 },
+      backgroundColor: "#1a1a1a",
+      borderColor: CHART.axis,
+      textStyle: { color: CHART.strong, fontFamily: "Barlow", fontSize: 17 },
     },
     xAxis: {
       type: "value",
@@ -48,19 +48,19 @@ export function BisectChart({ data, unit, better, zoom }: {
       name: "position among the commits searched (oldest left)",
       nameLocation: "middle",
       nameGap: 32,
-      nameTextStyle: { color: CHART.text, fontSize: 13 },
+      nameTextStyle: { color: CHART.text, fontSize: 15 },
       splitLine: { show: false },
-      axisLine: { lineStyle: { color: "#333" } },
-      axisLabel: { color: CHART.text, fontSize: 13 },
+      axisLine: { lineStyle: { color: CHART.axis } },
+      axisLabel: { color: CHART.text, fontSize: 15 },
     },
     yAxis: {
       type: "value",
       name: unit,
-      nameTextStyle: { color: CHART.text, fontSize: 14, align: "right" },
+      nameTextStyle: { color: CHART.text, fontSize: 16, align: "right" },
       scale: true,
       axisLine: { show: false },
       splitLine: { lineStyle: { color: CHART.grid } },
-      axisLabel: { color: CHART.text, fontSize: 14 },
+      axisLabel: { color: CHART.text, fontSize: 16 },
     },
     // Zoom with the bar under the chart (or the page's "Last steps" switch). No zooming by
     // scrolling on the chart: that would trap the page's own scroll.
@@ -68,7 +68,7 @@ export function BisectChart({ data, unit, better, zoom }: {
       {
         type: "slider", xAxisIndex: 0, filterMode: "none", height: 18, bottom: 8,
         ...(zoom ? { startValue: zoom[0], endValue: zoom[1] } : { start: 0, end: 100 }),
-        borderColor: "#333", fillerColor: "rgba(118, 185, 0, 0.15)", textStyle: { color: CHART.text },
+        borderColor: CHART.axis, fillerColor: "rgba(118, 185, 0, 0.15)", textStyle: { color: CHART.text },
       },
     ],
     series: [
@@ -94,7 +94,7 @@ export function BisectChart({ data, unit, better, zoom }: {
               ? [{ yAxis: newEnd.mean, name: "new level", lineStyle: { color: NEW_COLOR, width: 1.5, type: "solid" as const } }]
               : []),
             ...(halfway !== null
-              ? [{ yAxis: halfway, name: "halfway", lineStyle: { color: "#6a6a6a", type: "dotted" as const, width: 1.5 } }]
+              ? [{ yAxis: halfway, name: "halfway", lineStyle: { color: CHART.muted, type: "dotted" as const, width: 1.5 } }]
               : []),
             ...(data.culprit_position !== null
               ? [{
@@ -105,7 +105,7 @@ export function BisectChart({ data, unit, better, zoom }: {
                 }]
               : []),
           ],
-          label: { formatter: (p: any) => p.name, color: CHART.text, fontSize: 13, position: "insideEndTop" },
+          label: { formatter: (p: any) => p.name, color: CHART.text, fontSize: 15, position: "insideEndTop" },
         },
       },
       {
@@ -124,7 +124,7 @@ export function BisectChart({ data, unit, better, zoom }: {
           backgroundColor: CHART.strong,
           padding: [2, 5],
           fontWeight: 700,
-          fontSize: 13,
+          fontSize: 15,
         },
         tooltip: {
           formatter: (p: any) =>

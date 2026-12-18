@@ -1,10 +1,14 @@
 import { Badge } from "@mantine/core";
 
+import { CHART } from "../theme";
+
 // The statistics' verdict as a coloured badge: green better, red worse, grey can't tell.
 export function Verdict({ text }: { text: string }) {
-  const color = text === "REAL: better" ? "green" : text === "REAL: worse" ? "red" : "gray";
+  const real = text.startsWith("REAL");
+  const color = text === "REAL: better" ? CHART.better : text === "REAL: worse" ? CHART.worse : "gray";
+  // Black text on the filled green and red: 8:1 and 6:1, where white managed about 2.5:1.
   return (
-    <Badge color={color} variant={text.startsWith("REAL") ? "filled" : "outline"} size="lg" radius={0}>
+    <Badge color={color} c={real ? "#000" : undefined} variant={real ? "filled" : "outline"} size="xl" radius={0}>
       {text}
     </Badge>
   );

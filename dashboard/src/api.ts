@@ -122,6 +122,7 @@ export interface Capture {
 export interface GameStudy {
   experiment: string;
   synthetic: boolean; // generated captures with a known answer (D101), not real hardware
+  source: { name: string; url: string; note: string } | null; // captures shared by someone else, credited
   answer_key: { avg_fps_A: number; avg_fps_B: number; avg_fps_change_pct: number; stutters_per_capture: Record<string, number> } | null;
   metrics: string[];
   setups: { setup: string; gpu: string; captures: Capture[] }[]; // baseline first
@@ -142,6 +143,25 @@ export interface Frames {
   stutters: number[]; // positions in the whole capture
 }
 
+// The Haiku agent's answer (POST /api/ask, D83 to D90).
+export interface AskStep {
+  tool: string; // run_sql, compare or report
+  input: Record<string, unknown>;
+  result: string; // exactly what the model was shown
+  is_error: boolean;
+}
+
+export interface AskAnswer {
+  text: string;
+  steps: AskStep[];
+  unverified: string[]; // numbers no tool result backs, even after one retry
+  numbers: { start: number; end: number; text: string; verified: boolean }[];
+  stopped: boolean; // hit the 8-call limit
+  calls: number;
+  tokens: { input: number; output: number; cache_read: number; cache_write: number };
+  cost_usd: number | null;
+}
+
 async function get<T>(path: string): Promise<T> {
   const response = await fetch(path);
   if (!response.ok) {
@@ -151,7 +171,17 @@ async function get<T>(path: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+async function post<T>(path: string, body: unknown): Promise<T> {
+  const response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.detail ?? `${response.status} ${response.statusText}`);
+  }
+  return response.json() as Promise<T>;
+}
+
 export const api = {
+  ask: (question: string) => post<AskAnswer>("/api/ask", { question }),
   experiments: () => get<Experiment[]>("/api/experiments"),
   bisect: (name: string) => get<Bisect>(`/api/bisects/${encodeURIComponent(name)}`),
   game: (name: string) => get<GameStudy>(`/api/games/${encodeURIComponent(name)}`),

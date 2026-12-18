@@ -1,18 +1,31 @@
 /* Small additions on top of Mantine's theme (src/theme.ts). */
 
+/* White on black: thin strokes read as grey, so body text is medium weight, and macOS's
+   "antialiased" smoothing (which thins light text on dark) is switched back to normal. */
+body {
+  font-weight: 500;
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
+}
+.mantine-Text-root,
+.mantine-Table-td,
+.mantine-NavLink-description {
+  font-weight: 500;
+}
+
 /* Small capitals label above a value or section, e.g. "4 USERS". */
 .eyebrow {
   text-transform: uppercase;
   letter-spacing: 0.14em;
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--mantine-color-dimmed);
 }
 
 /* A card: slightly lifted from the black page, with a hairline border. */
 .panel {
-  background: #0d0d0d;
-  border: 1px solid #222;
+  background: #121212;
+  border: 1px solid #333;
 }
 
 /* Side menu: the active page gets a green bar on its left, not a filled block. */
@@ -21,7 +34,7 @@
   padding-block: 10px;
 }
 .nav-link[data-active] {
-  background: #111 !important;
+  background: #1c1c1c !important;
   border-left-color: #76b900;
 }
 .nav-link[data-active] .mantine-NavLink-label {
@@ -30,8 +43,44 @@
 
 /* Big number in a stat tile. */
 .stat-value {
-  font-size: 30px;
+  font-size: 36px;
   font-weight: 700;
   line-height: 1.1;
   font-variant-numeric: tabular-nums;
+}
+
+/* Table headers and row lines: visible against the cards. */
+.mantine-Table-th {
+  color: var(--mantine-color-dark-0);
+  border-bottom: 1px solid #3a3a3a !important;
+}
+.mantine-Table-tr {
+  border-color: #2a2a2a;
+}
+
+/* Ask page: the question box stands out from its card, and turns green when typing. */
+.ask-box textarea {
+  background: #1e1e1e;
+  border: 1px solid #555;
+  color: #f0f0f0;
+  font-size: 20px;
+}
+.ask-box textarea::placeholder {
+  color: #a8a8a8;
+}
+.ask-box textarea:focus {
+  border-color: #76b900;
+}
+
+/* Example questions: readable chips that light up green on hover. */
+.ask-example {
+  background: #1e1e1e;
+  border: 1px solid #4a4a4a;
+  color: #e6e6e6;
+  font-size: 17px;
+  padding: 9px 15px;
+}
+.ask-example:hover {
+  border-color: #76b900;
+  color: #fff;
 }

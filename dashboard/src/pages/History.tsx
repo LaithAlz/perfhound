@@ -51,7 +51,7 @@ export function History() {
       <div>
         <span className="eyebrow">Inference</span>
         <Title order={1}>vLLM history</Title>
-        <Text c="dimmed" maw={760} mt={6}>
+        <Text c="dimmed" maw={920} mt={6}>
           Every lasting change across {sweeps.length} sweeps of vLLM versions. Each sweep runs its versions taking
           turns on one GPU, so the card's own ups and downs cancel out. Click a row to see its runs.
         </Text>

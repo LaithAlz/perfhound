@@ -16,13 +16,13 @@ export function HistoryChart({ arms, changePoints, unit }: { arms: Arm[]; change
 
   const option: EChartsOption = {
     backgroundColor: "transparent",
-    textStyle: { fontFamily: "Barlow", color: CHART.text, fontSize: 14 },
+    textStyle: { fontFamily: "Barlow", color: CHART.text, fontSize: 16 },
     grid: { left: 70, right: 28, top: 48, bottom: longNames ? 90 : 44 },
     tooltip: {
       trigger: "item",
-      backgroundColor: "#111",
-      borderColor: "#333",
-      textStyle: { color: CHART.strong, fontFamily: "Barlow", fontSize: 15 },
+      backgroundColor: "#1a1a1a",
+      borderColor: CHART.axis,
+      textStyle: { color: CHART.strong, fontFamily: "Barlow", fontSize: 17 },
     },
     // A number axis labelled with versions (version i sits at x = i), rather than a
     // category axis: it allows positions between versions, for the change-point lines and
@@ -32,13 +32,13 @@ export function HistoryChart({ arms, changePoints, unit }: { arms: Arm[]; change
       min: -0.5,
       max: versions.length - 0.5,
       splitLine: { show: false },
-      axisLine: { lineStyle: { color: "#333" } },
-      axisTick: { customValues: atVersions, lineStyle: { color: "#333" } },
+      axisLine: { lineStyle: { color: CHART.axis } },
+      axisTick: { customValues: atVersions, lineStyle: { color: CHART.axis } },
       axisLabel: {
         customValues: atVersions,
         color: CHART.strong,
         fontFamily: "JetBrains Mono",
-        fontSize: 14,
+        fontSize: 16,
         rotate: longNames ? 20 : 0,
         formatter: (x: number) => versions[x] ?? "",
       },
@@ -46,12 +46,12 @@ export function HistoryChart({ arms, changePoints, unit }: { arms: Arm[]; change
     yAxis: {
       type: "value",
       name: unit,
-      nameTextStyle: { color: CHART.text, fontSize: 14, align: "right" },
+      nameTextStyle: { color: CHART.text, fontSize: 16, align: "right" },
       scale: true, // start near the data, not at zero, so differences are visible
       // Keep the axis at the left edge; by default it sits at x = 0, which is the first version.
       axisLine: { onZero: false, show: false },
       splitLine: { lineStyle: { color: CHART.grid } },
-      axisLabel: { color: CHART.text, fontSize: 14 },
+      axisLabel: { color: CHART.text, fontSize: 16 },
     },
     series: [
       {
@@ -105,7 +105,7 @@ export function HistoryChart({ arms, changePoints, unit }: { arms: Arm[]; change
             backgroundColor: CHART.change,
             padding: [3, 7],
             fontWeight: 700,
-            fontSize: 14,
+            fontSize: 16,
           },
           // Between the last version of the old level and the first of the new one;
           // on the version itself when the step happened inside its runs.

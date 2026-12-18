@@ -25,7 +25,7 @@ export function Bisect() {
       <div>
         <span className="eyebrow">Inference</span>
         <Title order={1}>Bisect</Title>
-        <Text c="dimmed" maw={760} mt={6}>
+        <Text c="dimmed" maw={920} mt={6}>
           Between a known-old and a known-new vLLM commit, test the one in the middle, keep the half that still
           holds the change, and repeat. Each step halves the suspects, like guessing a number.
         </Text>

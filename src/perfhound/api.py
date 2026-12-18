@@ -151,7 +151,7 @@ def create_app(connect=analytics.reader_connect, ask_fn=None) -> FastAPI:
         return {
             "experiment": name,
             # Generated captures with a known answer (D101): the page shows a badge and the key.
-            "synthetic": bool(info.get("synthetic")), "answer_key": info.get("answer_key"),
+            "synthetic": bool(info.get("synthetic")), "answer_key": info.get("answer_key"), "source": info.get("source"),
             "metrics": list(rep.metrics),
             "setups": [{"setup": s, "gpu": rep.gpus[s], "captures": [_capture(r) for r in rep.captures[s]]}
                        for s in rep.setups],
@@ -189,6 +189,9 @@ def create_app(connect=analytics.reader_connect, ask_fn=None) -> FastAPI:
         answer = (ask_fn or ask)(q.question)
         return {
             "text": answer.text, "steps": [asdict(s) for s in answer.steps], "unverified": answer.unverified,
+            # Every number the check looked at, and whether a tool result backs it (D83).
+            "numbers": [{"start": a, "end": b, "text": t, "verified": t not in answer.unverified}
+                        for a, b, t in analytics.number_spans(answer.text)],
             "stopped": answer.stopped, "calls": answer.calls, "tokens": answer.tokens, "cost_usd": answer.cost_usd,
         }
 

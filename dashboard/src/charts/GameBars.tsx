@@ -8,7 +8,7 @@ import { CHART, GREEN } from "../theme";
 //   bright bar   average fps (the mean over captures)
 //   dark bar     1% low, average of the worst 1% of frames, when the captures are long enough
 //   white dots   each capture on its own (one capture is one measurement, D82)
-const LOW = "#3f6300";
+const LOW = "#cbe697";
 
 export function GameBars({ study }: { study: GameStudy }) {
   const setups = study.setups.map((s) => s.setup);
@@ -20,28 +20,28 @@ export function GameBars({ study }: { study: GameStudy }) {
 
   const option: EChartsOption = {
     backgroundColor: "transparent",
-    textStyle: { fontFamily: "Barlow", color: CHART.text, fontSize: 14 },
+    textStyle: { fontFamily: "Barlow", color: CHART.text, fontSize: 16 },
     grid: { left: 24, right: 48, top: 36, bottom: 36, containLabel: true },
-    legend: { top: 0, right: 0, textStyle: { color: CHART.text, fontSize: 13 }, itemWidth: 14, itemHeight: 10 },
+    legend: { top: 0, right: 0, textStyle: { color: CHART.text, fontSize: 15 }, itemWidth: 14, itemHeight: 10 },
     tooltip: {
       trigger: "item",
-      backgroundColor: "#111",
-      borderColor: "#333",
-      textStyle: { color: CHART.strong, fontFamily: "Barlow", fontSize: 15 },
+      backgroundColor: "#1a1a1a",
+      borderColor: CHART.axis,
+      textStyle: { color: CHART.strong, fontFamily: "Barlow", fontSize: 17 },
     },
     yAxis: {
       type: "category",
       data: setups,
       inverse: true, // baseline at the top
-      axisLine: { lineStyle: { color: "#333" } },
-      axisLabel: { color: CHART.strong, fontSize: 14, width: 320, overflow: "truncate" },
+      axisLine: { lineStyle: { color: CHART.axis } },
+      axisLabel: { color: CHART.strong, fontSize: 16, width: 320, overflow: "truncate" },
     },
     xAxis: {
       type: "value",
       name: "fps",
       nameTextStyle: { color: CHART.text },
       splitLine: { lineStyle: { color: CHART.grid } },
-      axisLabel: { color: CHART.text, fontSize: 13 },
+      axisLabel: { color: CHART.text, fontSize: 15 },
     },
     series: [
       {

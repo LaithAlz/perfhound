@@ -23,13 +23,13 @@ export function FrameTrace({ frames }: { frames: Frames }) {
 
   const option: EChartsOption = {
     backgroundColor: "transparent",
-    textStyle: { fontFamily: "Barlow", color: CHART.text, fontSize: 14 },
+    textStyle: { fontFamily: "Barlow", color: CHART.text, fontSize: 16 },
     grid: { left: 64, right: 28, top: 40, bottom: 52 },
     tooltip: {
       trigger: "axis",
-      backgroundColor: "#111",
-      borderColor: "#333",
-      textStyle: { color: CHART.strong, fontFamily: "Barlow", fontSize: 15 },
+      backgroundColor: "#1a1a1a",
+      borderColor: CHART.axis,
+      textStyle: { color: CHART.strong, fontFamily: "Barlow", fontSize: 17 },
       formatter: (ps: any) => {
         const p = ps[0];
         const ms = p.value[1];
@@ -43,17 +43,17 @@ export function FrameTrace({ frames }: { frames: Frames }) {
       nameGap: 30,
       max: Math.ceil(t),
       splitLine: { show: false },
-      axisLine: { lineStyle: { color: "#333" } },
-      axisLabel: { color: CHART.text, fontSize: 13 },
+      axisLine: { lineStyle: { color: CHART.axis } },
+      axisLabel: { color: CHART.text, fontSize: 15 },
     },
     yAxis: {
       type: "value",
       name: "ms per frame",
-      nameTextStyle: { color: CHART.text, fontSize: 13, align: "left" },
+      nameTextStyle: { color: CHART.text, fontSize: 15, align: "left" },
       min: 0,
       max: top,
       splitLine: { lineStyle: { color: CHART.grid } },
-      axisLabel: { color: CHART.text, fontSize: 13 },
+      axisLabel: { color: CHART.text, fontSize: 15 },
     },
     series: [
       {
@@ -66,7 +66,7 @@ export function FrameTrace({ frames }: { frames: Frames }) {
         markArea: cut === null ? undefined : {
           silent: true,
           itemStyle: { color: "rgba(255, 255, 255, 0.06)" },
-          label: { color: CHART.text, fontSize: 13, position: "insideTop" },
+          label: { color: CHART.text, fontSize: 15, position: "insideTop" },
           data: [[{ name: "loading and warm-up: cut", xAxis: 0 }, { xAxis: cut }]],
         },
       },

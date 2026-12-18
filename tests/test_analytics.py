@@ -125,3 +125,11 @@ def test_report_tool(conn, reader):
 def test_the_reader_cannot_become_someone_else(conn, reader):
     with pytest.raises(psycopg.Error):
         reader.execute(f"SET ROLE {conn.info.user}")  # the owner of the tables
+
+
+def test_number_spans_find_each_checked_number_once():
+    from perfhound.analytics import number_spans
+
+    text = "vllm@0.24.0 cut first token from 230.0 to 203.7 ms (-11.44%) over 1,200 runs."
+    assert [t for _, _, t in number_spans(text)] == ["0.24.0", "230.0", "203.7", "-11.44", "1,200"]
+    assert all(text[a:b] == t for a, b, t in number_spans(text))

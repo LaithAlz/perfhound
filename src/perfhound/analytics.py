@@ -147,6 +147,18 @@ def numbers_in(text: str) -> list[Num]:
     return out
 
 
+def number_spans(text: str) -> list[tuple[int, int, str]]:
+    """Where each number that numbers_in() checks sits in the text: (start, end, as written).
+    For the dashboard, to highlight each number by whether it passed the check."""
+    spans = [(m.start(), m.end(), m.group()) for m in _VERSION_INSIDE.finditer(text)]
+    taken = [(a, b) for a, b, _ in spans]
+    for m in _NUMBER.finditer(text):
+        if m.group(2).count(".") >= 2 or any(a <= m.start() < b for a, b in taken):
+            continue  # a version, already in the list
+        spans.append((m.start(), m.end(), m.group()))
+    return sorted(spans)
+
+
 def unverified(reply: str, sources: list[str]) -> list[str]:
     """Numbers in the reply that appear in none of the sources (tool results and question)."""
     known = [n for s in sources for n in numbers_in(s)]

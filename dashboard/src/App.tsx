@@ -1,22 +1,20 @@
-import { AppShell, Group, NavLink, Stack, Text, Title } from "@mantine/core";
+import { AppShell, Group, NavLink, Stack, Title } from "@mantine/core";
 import { NavLink as RouterLink, Navigate, Route, Routes, useLocation } from "react-router-dom";
 
+import { Ask } from "./pages/Ask";
 import { Bisect } from "./pages/Bisect";
 import { Games } from "./pages/Games";
 import { History } from "./pages/History";
 import { GREEN } from "./theme";
 
-// The four pages (D91). Pages not built yet say so.
+// The four pages (D91).
 const PAGES = [
   { path: "/history", label: "vLLM history", hint: "versions over time", element: <History /> },
   { path: "/bisect", label: "Bisect", hint: "finding the one commit", element: <Bisect /> },
   { path: "/games", label: "Games", hint: "frame times", element: <Games /> },
-  { path: "/ask", label: "Ask", hint: "questions in plain English", element: <Soon what="ask" /> },
+  { path: "/ask", label: "Ask", hint: "questions in plain English", element: <Ask /> },
 ];
 
-function Soon({ what }: { what: string }) {
-  return <Text c="dimmed">The {what} page is next.</Text>;
-}
 
 export function App() {
   const { pathname } = useLocation();
@@ -44,7 +42,7 @@ export function App() {
               description={p.hint}
               active={pathname.startsWith(p.path)}
               className="nav-link"
-              styles={{ label: { fontSize: 17, fontWeight: 600 }, description: { fontSize: 14 } }}
+              styles={{ label: { fontSize: 19, fontWeight: 600 }, description: { fontSize: 16 } }}
             />
           ))}
         </Stack>
