@@ -52,7 +52,16 @@ export interface Sweep {
 }
 
 // One change point in one sweep, for one measure at one load (GET /api/findings).
+// Correcting for many tests at once (D104): Benjamini-Hochberg over every split tested.
+export interface Correction {
+  tests: number;
+  findings: number;
+  pass_at_5pct: number;
+  largest_q: number | null;
+}
+
 export interface Finding extends ChangePoint {
+  q_value: number; // after correcting for every test the search ran (D104)
   experiment: string;
   metric: string;
   load: number;
@@ -186,7 +195,7 @@ export const api = {
   bisect: (name: string) => get<Bisect>(`/api/bisects/${encodeURIComponent(name)}`),
   game: (name: string) => get<GameStudy>(`/api/games/${encodeURIComponent(name)}`),
   frames: (runId: number) => get<Frames>(`/api/captures/${runId}`),
-  findings: () => get<{ findings: Finding[]; steady: Steady[] }>("/api/findings"),
+  findings: () => get<{ findings: Finding[]; steady: Steady[]; correction: Correction }>("/api/findings"),
   sweep: (name: string, metric: string) =>
     get<Sweep>(`/api/sweeps/${encodeURIComponent(name)}?metric=${encodeURIComponent(metric)}`),
 };

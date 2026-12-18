@@ -32,7 +32,7 @@ export function History() {
   const data = useApi(api.findings, []);
   if (data.loading) return <Loader />;
   if (data.error) return <Alert color="red" title="Could not load the findings">{data.error}</Alert>;
-  const { findings, steady } = data.data!;
+  const { findings, steady, correction } = data.data!;
 
   const keep = (r: Finding | Steady) =>
     (sweep === "all" || r.experiment === sweep) &&
@@ -63,6 +63,14 @@ export function History() {
         <Stat label="Steady" value={quiet.length} detail="series with no change point" />
         <Stat label="One-run blips" value={oneRun.length} detail="inside one version, hidden by default" />
       </SimpleGrid>
+
+      {correction.largest_q !== null && (
+        <Text maw={920}>
+          <b>Corrected for testing many series at once.</b> The search ran {correction.tests} tests across every sweep,
+          measure and load; {correction.pass_at_5pct} of {correction.findings} findings still pass with under 5% expected
+          to be flukes (Benjamini-Hochberg, largest q = {correction.largest_q.toFixed(3)}). Each row's q is in its last column.
+        </Text>
+      )}
 
       <Group align="flex-end" gap="xl" className="panel" p="md">
         <Select
@@ -138,6 +146,7 @@ function FindingsTable({ rows, open, onOpen }: { rows: Finding[]; open: string |
           <Table.Th ta="right">Old → new</Table.Th>
           <Table.Th ta="right">Change</Table.Th>
           <Table.Th>That step alone</Table.Th>
+          <Table.Th ta="right">Fluke risk (q)</Table.Th>
         </Table.Tr>
       </Table.Thead>
       <Table.Tbody>
@@ -160,10 +169,11 @@ function FindingsTable({ rows, open, onOpen }: { rows: Finding[]; open: string |
                 </Table.Td>
                 <ChangeCell f={f} />
                 <Table.Td>{f.step ? <Verdict text={f.step.verdict} /> : <Text c="dimmed" size="sm">one version</Text>}</Table.Td>
+                <Table.Td ta="right" style={{ fontVariantNumeric: "tabular-nums" }}>{f.q_value.toFixed(3)}</Table.Td>
               </Table.Tr>
               {isOpen && (
                 <Table.Tr>
-                  <Table.Td colSpan={8} p="md" bg="dark.8">
+                  <Table.Td colSpan={9} p="md" bg="dark.8">
                     <SweepCard experiment={f.experiment} metric={f.metric} load={f.load} />
                   </Table.Td>
                 </Table.Tr>

@@ -30,7 +30,7 @@ from pydantic import BaseModel
 
 from perfhound import analytics, db
 from perfhound.bisect import narrowing
-from perfhound.changepoint import find_change_points
+from perfhound.changepoint import benjamini_hochberg, search
 from perfhound.compare import HIGHER_IS_BETTER, Comparison, verdict
 from perfhound.frames import stutters
 from perfhound.noise import t_multiplier
@@ -88,7 +88,7 @@ def create_app(connect=analytics.reader_connect, ask_fn=None) -> FastAPI:
             names = [n for (n,) in conn.execute(
                 "SELECT name FROM experiments WHERE kind = 'sweep' ORDER BY id").fetchall()]
             studies = {n: load_experiment(conn, n)[1] for n in names}
-        rows, steady = [], []
+        rows, steady, tested = [], [], []
         for name, runs in studies.items():
             for metric in FINDING_METRICS:
                 try:
@@ -100,6 +100,7 @@ def create_app(connect=analytics.reader_connect, ask_fn=None) -> FastAPI:
                         continue
                     where = {"experiment": name, "metric": metric, "load": load["load"], "gpus": body["gpus"],
                              "versions": len(load["arms"]), "runs": sum(a["n"] for a in load["arms"])}
+                    tested += load["tested_p_values"]
                     if not load["change_points"]:
                         steady.append(where)
                     steps = {(c["a"], c["b"]): c for c in load["neighbours"] if c}
@@ -107,8 +108,19 @@ def create_app(connect=analytics.reader_connect, ask_fn=None) -> FastAPI:
                         went_up = cp["change_pct"] > 0
                         rows.append({**where, **cp, "better": went_up == (metric in HIGHER_IS_BETTER),
                                      "step": steps.get((cp["after_arm"], cp["arm"]))})
+        # Correct for testing many series (D104). Every found change point is one of the tested
+        # splits, so its q-value comes from ranking its p-value among all of them.
+        q = benjamini_hochberg(tested) if tested else []
+        q_of = {}
+        for p, qv in zip(tested, q):
+            q_of[p] = min(q_of.get(p, 1.0), qv)  # equal p-values get equal q-values
+        for r in rows:
+            r["q_value"] = q_of[r["p_value"]]
         rows.sort(key=lambda r: (r["inside_a_version"], -abs(r["change_pct"])))
-        return {"findings": rows, "steady": steady}
+        correction = {"tests": len(tested), "findings": len(rows),
+                      "pass_at_5pct": sum(r["q_value"] < 0.05 for r in rows),
+                      "largest_q": max((r["q_value"] for r in rows), default=None)}
+        return {"findings": rows, "steady": steady, "correction": correction}
 
     @app.get("/api/bisects/{name}")
     def bisect(name: str, metric: str | None = None):
@@ -212,12 +224,14 @@ def _sweep(name: str, runs, metric: str) -> dict:
     loads = []
     for load in rep.loads:
         arms = [_arm(a, rep.labels[a], [r[metric] for r in rep.runs[(a, load)] if metric in r]) for a in rep.arms]
+        points, tested = _change_points(rep.arms, arms)
         loads.append({
             "load": load,
             "arms": arms,
             "neighbours": [_comparison(a, b, dict(results).get(metric), metric)
                            for at, a, b, results in rep.neighbours if at == load],
-            "change_points": _change_points(rep.arms, arms),
+            "change_points": points,
+            "tested_p_values": tested,  # every split the search tested, for the correction (D104)
         })
     return {"experiment": name, "metric": metric, "gpus": sorted(rep.gpus), "loads": loads}
 
@@ -259,12 +273,13 @@ def _change_points(order: list[str], arms: list[dict]) -> list[dict]:
     for a in arms:
         values += a["values"]
         owner += [a["arm"]] * len(a["values"])
+    found = search(values)
     out = []
-    for cp in find_change_points(values):
+    for cp in found.points:
         out.append({"arm": owner[cp.index], "after_arm": owner[cp.index - 1], "before_mean": cp.before_mean,
                     "after_mean": cp.after_mean, "change_pct": cp.change_pct, "p_value": cp.p_value,
                     "inside_a_version": owner[cp.index] == owner[cp.index - 1]})
-    return out
+    return out, found.tested
 
 
 app = create_app()  # for `uvicorn perfhound.api:app`

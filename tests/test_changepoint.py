@@ -1,6 +1,7 @@
 """Change points planted in fake histories: does the detector find them, and only them?"""
 
 import numpy as np
+import pytest
 
 from perfhound.changepoint import find_change_points, split_scores
 
@@ -53,3 +54,23 @@ def test_one_weird_value_is_not_a_change_point():
 def test_split_scores_peak_at_the_true_split():
     x = np.array([10.0] * 10 + [20.0] * 10) + np.tile([0.1, -0.1], 10)
     assert split_scores(x).argmax() == 10
+
+
+def test_benjamini_hochberg_matches_the_textbook_example():
+    from perfhound.changepoint import benjamini_hochberg
+
+    # Sorted bars m*p/k: 0.005 -> 0.02, 0.01 -> 0.02, 0.03 -> 0.04, 0.04 -> 0.04 (same as R's p.adjust).
+    assert benjamini_hochberg([0.01, 0.04, 0.03, 0.005]) == pytest.approx([0.02, 0.04, 0.04, 0.02])
+    # A q-value never drops below its p-value, and never exceeds 1.
+    q = benjamini_hochberg([0.2, 0.9, 0.5])
+    assert all(qv >= p for qv, p in zip(q, [0.2, 0.9, 0.5])) and max(q) <= 1.0
+
+
+def test_search_counts_every_test_including_the_ones_that_find_nothing():
+    from perfhound.changepoint import search
+
+    flat = search(np.random.default_rng(3).normal(100, 2, 24))
+    assert flat.points == [] and len(flat.tested) == 1  # one test, nothing found: still counted
+    step = search(np.r_[np.random.default_rng(4).normal(100, 2, 12), np.random.default_rng(5).normal(110, 2, 12)])
+    assert len(step.points) == 1 and len(step.tested) == 3  # the whole, then each side
+    assert step.points[0].p_value == pytest.approx(1 / 10_000)  # 9,999 shuffles: floor is 1 in 10,000

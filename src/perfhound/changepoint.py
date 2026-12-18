@@ -36,7 +36,12 @@ from dataclasses import dataclass
 import numpy as np
 
 MIN_SEGMENT = 3
-SHUFFLES = 999
+# 9,999 shuffles: the smallest p-value a shuffle test can report is 1/(shuffles + 1), so
+# 999 could never show anything rarer than 1 in 1,000. The strongest changes then all
+# tie at 0.001, which hides how strong they are and starves the many-tests correction
+# below (D104). The shuffles run as one batch, so this costs well under a second more.
+SHUFFLES = 9999
+BATCH = 2000  # shuffles scored at once; bounds memory on long series
 ALPHA = 0.01  # accept a change point if luck scores this high in under 1% of shuffles
 
 
@@ -77,17 +82,41 @@ def split_scores(x: np.ndarray, min_segment: int = MIN_SEGMENT) -> np.ndarray:
     return scores
 
 
+def _max_scores(rows: np.ndarray, min_segment: int) -> np.ndarray:
+    """The best split score of each row: split_scores for many shuffled series at once."""
+    m, n = rows.shape
+    k = np.arange(min_segment, n - min_segment + 1)
+    zeros = np.zeros((m, 1))
+    csum = np.concatenate((zeros, np.cumsum(rows, axis=1)), axis=1)
+    csq = np.concatenate((zeros, np.cumsum(rows * rows, axis=1)), axis=1)
+    n_left, n_right = k, n - k
+    sum_left, sum_right = csum[:, k], csum[:, [n]] - csum[:, k]
+    sq_left, sq_right = csq[:, k], csq[:, [n]] - csq[:, k]
+    mean_left, mean_right = sum_left / n_left, sum_right / n_right
+    within = (sq_left - n_left * mean_left**2) + (sq_right - n_right * mean_right**2)
+    se = np.sqrt(np.maximum(within, 0.0) / (n - 2) * (1 / n_left + 1 / n_right))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.abs(mean_left - mean_right) / se
+    return np.nan_to_num(t, nan=0.0, posinf=1e12).max(axis=1)
+
+
 def _best_split(x: np.ndarray, rng: np.random.Generator, min_segment: int, shuffles: int):
     scores = split_scores(x, min_segment)
     best = int(scores.argmax())
     if scores[best] == 0:
         return None
     lucky = 0
-    for _ in range(shuffles):
-        if split_scores(rng.permutation(x), min_segment).max() >= scores[best]:
-            lucky += 1
+    for done in range(0, shuffles, BATCH):
+        rows = rng.permuted(np.tile(x, (min(BATCH, shuffles - done), 1)), axis=1)
+        lucky += int((_max_scores(rows, min_segment) >= scores[best]).sum())
     p_value = (lucky + 1) / (shuffles + 1)
     return best, p_value
+
+
+@dataclass
+class Search:
+    points: list[ChangePoint]  # the change points found, in order
+    tested: list[float]  # the p-value of every split tested, found or not (for D104)
 
 
 def find_change_points(
@@ -98,10 +127,23 @@ def find_change_points(
     seed: int = 0,
 ) -> list[ChangePoint]:
     """All change points in a history, in order. values = one number per version."""
+    return search(values, min_segment, alpha, shuffles, seed).points
+
+
+def search(
+    values,
+    min_segment: int = MIN_SEGMENT,
+    alpha: float = ALPHA,
+    shuffles: int = SHUFFLES,
+    seed: int = 0,
+) -> Search:
+    """find_change_points, plus the p-value of every test it ran. Each segment checked is
+    one more chance for luck, so a fair correction counts the tests that found nothing too."""
     x = np.asarray(values, dtype=float)
     rng = np.random.default_rng(seed)
     found: list[int] = []
     p_values: dict[int, float] = {}
+    tested: list[float] = []
 
     segments = [(0, len(x))]
     while segments:
@@ -110,6 +152,7 @@ def find_change_points(
         if result is None:
             continue
         split, p = result
+        tested.append(p)
         if p >= alpha:
             continue
         cp = start + split
@@ -125,4 +168,24 @@ def find_change_points(
         before = float(x[bounds[i - 1]:cp].mean())
         after = float(x[cp:bounds[i + 1]].mean())
         out.append(ChangePoint(cp, before, after, (after - before) / before * 100, p_values[cp]))
-    return out
+    return Search(out, tested)
+
+
+def benjamini_hochberg(p_values: list[float]) -> list[float]:
+    """q-values for a family of tests (Benjamini and Hochberg, 1995), in the input's order.
+
+    Testing many series means luck will eventually pass one. The fix used here: sort the
+    p-values, give the k-th smallest of m the bar 5% x k/m, and report each test's q-value,
+    the smallest false-alarm share at which it would still pass. Reporting every finding
+    with q under 0.05 means that, on average, under 5% of what is reported is a fluke.
+    The family must include the tests that found nothing: leaving them out shrinks m and
+    makes every bar look easier than it is.
+    """
+    m = len(p_values)
+    order = np.argsort(p_values)
+    ranked = np.asarray(p_values, dtype=float)[order] * m / np.arange(1, m + 1)
+    # A q-value can't exceed the one ranked above it: take the running minimum from the top.
+    q_sorted = np.minimum(1.0, np.minimum.accumulate(ranked[::-1])[::-1])
+    q = np.empty(m)
+    q[order] = q_sorted
+    return q.tolist()
