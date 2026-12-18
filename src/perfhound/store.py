@@ -26,6 +26,7 @@ from datetime import datetime
 from pathlib import Path
 
 import psycopg
+from psycopg.types.json import Jsonb
 
 from perfhound import db
 from perfhound.harness.client import RequestResult
@@ -123,7 +124,12 @@ def store_commit_lists(directory: str | Path, conn) -> list[str]:
         if len(commits) != doc["commits"]:
             raise ValueError(f"{path}: commit_list has {len(commits)} commits, the bisect searched {doc['commits']}")
         name = path.name.removesuffix("-bisect.json")
-        db.save_bisect_commits(conn, db.get_or_create_experiment(conn, name, "bisect"), commits)
+        exp = db.get_or_create_experiment(conn, name, "bisect")
+        db.save_bisect_commits(conn, exp, commits)
+        # The measure and load that judged it: older bisects only wrote these in the summary.
+        conn.execute("UPDATE experiments SET info = info || %s WHERE id = %s",
+                     (Jsonb({"bisect_metric": doc["metric"], "bisect_load": doc["load"]}), exp))
+        conn.commit()
         stored.append(name)
     return stored
 

@@ -110,12 +110,13 @@ def create_app(connect=analytics.reader_connect, ask_fn=None) -> FastAPI:
     @app.get("/api/bisects/{name}")
     def bisect(name: str, metric: str | None = None):
         runs = study(name, ("bisect",))
-        try:
-            rep = bisect_report(runs, metric)
-        except ValueError as e:
-            raise HTTPException(400, str(e)) from e
         with connect() as conn:
             commits = db.load_bisect_commits(conn, name)
+            (info,) = conn.execute("SELECT info FROM experiments WHERE name = %s", (name,)).fetchone()
+        try:
+            rep = bisect_report(runs, metric or info.get("bisect_metric"))
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
         where = {c: i for i, c in enumerate(commits)}
         steps = 0
         tested = []

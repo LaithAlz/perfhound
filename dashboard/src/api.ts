@@ -73,6 +73,42 @@ export interface Steady {
   runs: number;
 }
 
+// One commit a bisect measured (GET /api/bisects/{name}).
+export interface Tested {
+  step: number | null; // 1, 2, 3... for search steps; null for the two ends and the confirmation
+  commit: string;
+  role: "old_end" | "new_end" | "step" | "confirm_before" | "confirm_culprit";
+  position: number | null; // where it sits among the searched commits (D98)
+  label: string | null; // "old", "new" or "unclear", worked out from its runs
+  runs: number;
+  mean: number | null;
+  values: number[];
+}
+
+export interface WindowStep {
+  commit: string;
+  position: number;
+  label: string;
+  left: number; // the culprit is in (left, right]
+  right: number;
+  suspects: number;
+}
+
+export interface Bisect {
+  experiment: string;
+  metric: string;
+  load: number;
+  gpus: string[];
+  tested: Tested[];
+  culprit: string | null;
+  culprit_position: number | null;
+  steps: number;
+  commits: number; // how many commits were searched (0 if the list was never stored)
+  narrowing: WindowStep[];
+  confirm_load: number | null;
+  confirm: (Comparison | null)[];
+}
+
 async function get<T>(path: string): Promise<T> {
   const response = await fetch(path);
   if (!response.ok) {
@@ -84,6 +120,7 @@ async function get<T>(path: string): Promise<T> {
 
 export const api = {
   experiments: () => get<Experiment[]>("/api/experiments"),
+  bisect: (name: string) => get<Bisect>(`/api/bisects/${encodeURIComponent(name)}`),
   findings: () => get<{ findings: Finding[]; steady: Steady[] }>("/api/findings"),
   sweep: (name: string, metric: string) =>
     get<Sweep>(`/api/sweeps/${encodeURIComponent(name)}?metric=${encodeURIComponent(metric)}`),

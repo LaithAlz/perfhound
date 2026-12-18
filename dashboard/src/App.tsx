@@ -1,13 +1,14 @@
 import { AppShell, Box, Group, NavLink, Stack, Text, Title } from "@mantine/core";
 import { NavLink as RouterLink, Navigate, Route, Routes, useLocation } from "react-router-dom";
 
+import { Bisect } from "./pages/Bisect";
 import { History } from "./pages/History";
 import { GREEN } from "./theme";
 
 // The four pages (D91). Pages not built yet say so.
 const PAGES = [
   { path: "/history", label: "vLLM history", hint: "versions over time", element: <History /> },
-  { path: "/bisect", label: "Bisect", hint: "finding the one commit", element: <Soon what="bisect" /> },
+  { path: "/bisect", label: "Bisect", hint: "finding the one commit", element: <Bisect /> },
   { path: "/games", label: "Games", hint: "frame times", element: <Soon what="games" /> },
   { path: "/ask", label: "Ask", hint: "questions in plain English", element: <Soon what="ask" /> },
 ];

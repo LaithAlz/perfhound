@@ -10,7 +10,8 @@ from perfhound.store import store_commit_lists
 
 def _summary(path, commits, searched):
     path.write_text(json.dumps({"good": commits[0], "bad": commits[-1], "commits": searched,
-                                "tested": [], "culprits": [], "commit_list": commits}))
+                                "tested": [], "culprits": [], "commit_list": commits,
+                                "metric": "ttft_mean_ms", "load": 4.0}))
 
 
 def test_pull_stores_the_list_found_next_to_the_run_folder(conn, tmp_path):
@@ -18,6 +19,8 @@ def test_pull_stores_the_list_found_next_to_the_run_folder(conn, tmp_path):
     _summary(tmp_path / "bisect-x-bisect.json", ["a", "b", "c"], 3)
     assert store_commit_lists(tmp_path / "bisect-x", conn) == ["bisect-x"]
     assert db.load_bisect_commits(conn, "bisect-x") == ["a", "b", "c"]
+    (info,) = conn.execute("SELECT info FROM experiments WHERE name = 'bisect-x'").fetchone()
+    assert info == {"bisect_metric": "ttft_mean_ms", "bisect_load": 4.0}
     # Storing again replaces rather than doubling.
     _summary(tmp_path / "bisect-x-bisect.json", ["a", "b", "c", "d"], 4)
     store_commit_lists(tmp_path / "bisect-x", conn)
