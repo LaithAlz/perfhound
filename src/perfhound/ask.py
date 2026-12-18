@@ -40,9 +40,13 @@ SYSTEM = """You answer questions about perfhound, a benchmark results database f
 never guess.
 
 The database (PostgreSQL):
-- experiments(id, name, kind): one study. kind is sweep (many versions taking turns on one \
+- experiments(id, name, kind, info JSONB): one study. kind is sweep (many versions taking turns on one \
 GPU), ab (two servers taking turns), bisect (searching commits), noise (repeats of one \
-setup), soak (warm-up runs), crosscheck, game.
+setup), soak (warm-up runs), crosscheck, game. info: bisect_metric and bisect_load (what a \
+bisect judged by); synthetic (true for generated game captures) with answer_key; source \
+(where shared captures came from).
+- bisect_commits(experiment_id, position, commit): every commit a bisect searched, in order \
+(position 0 is the known-old end). COUNT(*) per experiment is the number of commits searched.
 - runs(id, experiment_id, machine_id, workload, subject, config JSONB, env JSONB, \
 repeat_idx, started_at, finished_at, wall_s): one measured run. workload is inference, \
 startup (a server start) or game. subject is what was measured, e.g. 'vllm@0.24.0', or the \

@@ -36,7 +36,7 @@ Four pages, served by a FastAPI JSON API over a read-only database user.
 | Games | Setups compared with 95% ranges, then any capture's frame-time trace with stutters marked |
 | Ask | Questions in plain English, answered by Claude Haiku with read-only SQL tools |
 
-The Ask page checks every number in an answer against the tool results it came from and underlines it green or red, so an answer can be audited rather than trusted. It costs under half a cent per question.
+The Ask page checks every number in an answer against the tool results it came from and underlines it green or red, so an answer can be audited rather than trusted. It costs under half a cent per question. It also sits a 15-question exam with an answer key checked in code, including three trap questions whose right answer is "the data doesn't show that". It scores 15 of 15. The first run scored 14 of 15 (after fixing two marks my answer key got wrong) and exposed a real bug: the agent had never been told about a table added later, so it said the data wasn't stored. A test now fails if any table goes undescribed. Run it with `PERFHOUND_EVAL=1 uv run pytest tests/test_ask_eval.py -s` (about $0.02).
 
 ![vLLM history page](docs/images/history.png)
 ![Games page](docs/images/games.png)
@@ -91,7 +91,7 @@ createdb perfhound_test
 uv run pytest
 ```
 
-194 tests. Many of them plant a known answer and check that it comes back out: a slowdown the A/B test must catch, stutters at exact frames, a loading screen of known length, a culprit at a known position. The statistical traps found along the way, such as peeking at results after every round or prompts that share a cached prefix, each have a test that fails if they return.
+204 tests, plus the 15-question Ask exam, which runs only when asked. Many of them plant a known answer and check that it comes back out: a slowdown the A/B test must catch, stutters at exact frames, a loading screen of known length, a culprit at a known position. The statistical traps found along the way, such as peeking at results after every round or prompts that share a cached prefix, each have a test that fails if they return.
 
 ## Design decisions
 
