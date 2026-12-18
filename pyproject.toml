@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "aiohttp>=3.10",
+    "anthropic>=2.22.0",
     "numpy>=2.0",
     "psycopg[binary]>=3.2",
 ]

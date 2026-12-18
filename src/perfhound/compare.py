@@ -23,7 +23,12 @@ import psycopg
 from perfhound.noise import REPORT_METRICS, mde_pct, t_multiplier
 
 # For these, a bigger number is good. For everything else (latencies), smaller is good.
-HIGHER_IS_BETTER = {"output_tok_s", "req_s", "goodput_req_s", "slo_attainment"}
+HIGHER_IS_BETTER = {
+    "output_tok_s", "req_s", "goodput_req_s", "slo_attainment",
+    # games: frames per second, made and shown, and both kinds of lows (D76)
+    *(f"{side}{m}" for side in ("", "display_") for m in
+      ("avg_fps", "low1_pct_fps", "low1_avg_fps", "low01_pct_fps", "low01_avg_fps")),
+}
 
 MAX_RUNS_SUGGESTED = 500
 
@@ -176,7 +181,9 @@ def compare_runs(
     for metric in metrics:
         a = [r[metric] for r in a_runs if metric in r]
         b = [r[metric] for r in b_runs if metric in r]
-        if len(a) >= 2 and len(b) >= 2:
+        # A change in percent needs A's average to be non-zero (0 stutters a minute, say);
+        # such a metric is left out here, and the averages are still shown by the reports.
+        if len(a) >= 2 and len(b) >= 2 and np.mean(a) != 0:
             out.append((metric, compare(a, b)))
     return out
 

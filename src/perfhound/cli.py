@@ -165,6 +165,12 @@ def cmd_import_capture(args: argparse.Namespace) -> None:
                   f"{int(m['stutter_count'])} stutters{shown}")
 
 
+def cmd_ask(args: argparse.Namespace) -> None:
+    from perfhound.ask import ask, format_answer
+
+    print(format_answer(ask(args.question)))
+
+
 def cmd_mock(args: argparse.Namespace) -> None:
     from perfhound.mockserver import serve
 
@@ -209,10 +215,10 @@ def main(argv: list[str] | None = None) -> None:
     pull_p.add_argument("directory", help="folder of run .json files (searched recursively)")
     pull_p.set_defaults(func=cmd_pull)
 
-    rep = sub.add_parser("report", help="report on a finished sweep, A/B or bisect, from the stored runs")
+    rep = sub.add_parser("report", help="report on a finished sweep, A/B, bisect or game study, from the stored runs")
     rep.add_argument("experiment", help="e.g. sweep-zoom2-v1, ab-async-0.14-v1, bisect-fix-v1")
-    rep.add_argument("--arms", help="sweep/A/B: arms in this order, comma-separated (default: by version)")
-    rep.add_argument("--metric", help="sweep/A/B: the measure listed first; bisect: the measure that judged it")
+    rep.add_argument("--arms", help="sweep/A/B: arms in this order (default: by version); game: setups, the first is the baseline")
+    rep.add_argument("--metric", help="sweep/A/B/game: the measure listed first; bisect: the measure that judged it")
     rep.set_defaults(func=cmd_report)
 
     cap = sub.add_parser("import-capture", help="store game capture CSVs (PresentMon, FrameView, MangoHud)")
@@ -223,6 +229,10 @@ def main(argv: list[str] | None = None) -> None:
     cap.add_argument("--setting", action="append", default=[], metavar="KEY=VALUE",
                      help="a chosen setting, e.g. --setting preset=high (repeatable)")
     cap.set_defaults(func=cmd_import_capture)
+
+    ask_p = sub.add_parser("ask", help="ask a question about the stored results in plain English (Claude Haiku)")
+    ask_p.add_argument("question")
+    ask_p.set_defaults(func=cmd_ask)
 
     mock = sub.add_parser("mock-server", help="fake streaming server with known latencies")
     mock.add_argument("--port", type=int, default=8099)

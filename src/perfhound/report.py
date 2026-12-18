@@ -1,7 +1,7 @@
 """Reports on a finished study, read back from the database: `perfhound report EXPERIMENT`.
 
 Every results table on the decisions page comes from here, so anyone can rerun the
-numbers from the stored runs. Two kinds of study:
+numbers from the stored runs. Three kinds of study:
 
   turns   sweeps and A/Bs: several servers taking turns on one card (D60, D62). Per
           arm and load: averages, neighbour comparisons, first against last, every
@@ -9,6 +9,11 @@ numbers from the stored runs. Two kinds of study:
   bisect  one commit at a time (D67 to D72): the two ends, each commit in the order it
           was tested with its label worked out again from its stored runs, and the
           confirmation of the culprit against the commit before it.
+  game    captures grouped by setup (game, chosen settings, PC). One capture is one
+          measurement (D82): each setup is compared with the first one by the same
+          Welch test as vLLM runs. Frames are not the unit: the frames of one capture
+          rise and fall together (a warm PC slows all of them), so pooling them would
+          call one unlucky capture a real change.
 
 Each report is calculated first (plain data, which the tests check) and printed
 second, so the arithmetic never hides inside print statements.
@@ -40,6 +45,7 @@ class Run:
     metrics: dict[str, float]
     gpu: str  # e.g. "NVIDIA A10 (OCI)"
     started_at: datetime
+    config: dict = field(default_factory=dict)
 
     @property
     def arm(self) -> str | None:
@@ -55,7 +61,7 @@ def load_experiment(conn: psycopg.Connection, name: str) -> tuple[str, list[Run]
     rows = conn.execute(
         """
         SELECT r.id, r.workload, r.subject, r.config, r.env, r.started_at,
-               m.info->'gpus'->0->>'name', m.info->>'cloud'
+               COALESCE(m.info->'gpus'->0->>'name', m.info->>'gpu'), m.info->>'cloud'
         FROM runs r JOIN machines m ON m.id = r.machine_id
         WHERE r.experiment_id = %s
         ORDER BY r.started_at, r.id
@@ -70,7 +76,7 @@ def load_experiment(conn: psycopg.Connection, name: str) -> tuple[str, list[Run]
     runs = [
         Run(id=rid, workload=workload, subject=subject,
             load=config.get("concurrency", config.get("rate_per_s")), env=env,
-            metrics=metrics.get(rid, {}), started_at=started,
+            metrics=metrics.get(rid, {}), started_at=started, config=config,
             gpu=f"{gpu or 'unknown GPU'}" + (f" ({cloud.removeprefix('CLOUD_PROVIDER_')})" if cloud else ""))
         for rid, workload, subject, config, env, started, gpu, cloud in rows
     ]
@@ -270,6 +276,61 @@ def format_bisect(rep: BisectReport) -> str:
     return "\n".join(out)
 
 
+# ------------------------------------------------------------------ game captures
+
+GAME_METRICS = ("avg_fps", "low1_avg_fps", "low1_pct_fps", "stutters_per_min", "display_avg_fps")
+
+
+@dataclass
+class GameReport:
+    setups: list[str]  # baseline first
+    runs: dict[str, list[dict[str, float]]]  # setup -> each capture's metrics
+    gpus: dict[str, str]
+    versus_first: list[tuple[str, list[tuple[str, Comparison]]]]  # (setup, comparisons with setups[0])
+    unsettled: list[str]  # captures where auto-trim found no steady gameplay (D81)
+    metrics: tuple[str, ...] = GAME_METRICS
+
+
+def _setup(r: Run) -> str:
+    settings = " ".join(f"{k}={v}" for k, v in sorted(r.config.items()) if k != "tool")
+    return f"{r.subject} {settings}".strip()
+
+
+def game_report(runs: list[Run], setups: list[str] | None = None, metrics=GAME_METRICS) -> GameReport:
+    captures = [r for r in runs if r.workload == "game"]
+    if not captures:
+        raise ValueError("no game captures here")
+    # A setup is the game plus its chosen settings, on one PC.
+    key = {r.id: _setup(r) + (f" [{r.gpu}]" if len({c.gpu for c in captures}) > 1 else "") for r in captures}
+    setups = setups or list(dict.fromkeys(key[r.id] for r in captures))  # first captured first
+    grouped = {s: [r.metrics for r in captures if key[r.id] == s] for s in setups}
+    return GameReport(
+        setups=setups, runs=grouped, metrics=tuple(metrics),
+        gpus={s: next(r.gpu for r in captures if key[r.id] == s) for s in setups},
+        versus_first=[(s, compare_runs(grouped[setups[0]], grouped[s], metrics)) for s in setups[1:]],
+        unsettled=[r.env.get("source_file", str(r.id)) for r in captures if r.env.get("trim_settled") is False],
+    )
+
+
+def format_game(rep: GameReport) -> str:
+    out = ["Each capture is one measurement; frames are summarised within their capture first (D82).", ""]
+    for s in rep.setups:
+        runs = rep.runs[s]
+        cells = "  ".join(f"{_short(m)} {_mean(r[m] for r in runs if m in r):8.2f}"
+                          for m in rep.metrics if any(m in r for r in runs))
+        out.append(f"  {s:<40} n={len(runs):<3} {cells}")
+    base = rep.setups[0]
+    for s, results in rep.versus_first:
+        out += ["", f"  {base} -> {s}:"]
+        out += [f"    {line}" for line in _comparison_line(results).split(" | ")] if results else \
+               ["    needs at least 2 captures on each side"]
+    if rep.unsettled:
+        out += ["", f"  No steady gameplay found, nothing cut (loading may be in the numbers): {', '.join(rep.unsettled)}"]
+    out += ["", "Each comparison: change vs the first setup, the 95% range for the true change, and the verdict.",
+            "Many comparisons at 95% each: about 1 in 20 \"REAL\" results can be luck; treat tiny ones as maybe."]
+    return "\n".join(out)
+
+
 # ------------------------------------------------------------------ entry point
 
 def report(conn: psycopg.Connection, experiment: str, arms: list[str] | None = None,
@@ -280,4 +341,7 @@ def report(conn: psycopg.Connection, experiment: str, arms: list[str] | None = N
     if kind in ("sweep", "ab"):
         metrics = (metric, *[m for m in TURNS_METRICS if m != metric]) if metric else TURNS_METRICS
         return format_turns(turns_report(runs, arms, metrics))
+    if kind == "game":
+        metrics = (metric, *[m for m in GAME_METRICS if m != metric]) if metric else GAME_METRICS
+        return format_game(game_report(runs, arms, metrics))
     raise ValueError(f"{experiment} is a {kind!r} study; use `perfhound noise --analyze-only` or `perfhound compare`")

@@ -6,3 +6,6 @@ dist/
 *.egg-info/
 results/
 data/
+
+# secrets: the Anthropic API key (D89). Never commit.
+.env
