@@ -138,11 +138,39 @@ def cmd_ab(args: argparse.Namespace) -> None:
 
 
 def cmd_pull(args: argparse.Namespace) -> None:
-    from perfhound.store import pull
+    from perfhound.store import pull, store_commit_lists
 
     with db.connect() as conn:
         imported, skipped = pull(args.directory, conn)
+        lists = store_commit_lists(args.directory, conn)
     print(f"imported {imported} runs, skipped {skipped} already imported")
+    for name in lists:
+        print(f"stored the commit list of {name}")
+
+
+def cmd_fill_commits(args: argparse.Namespace) -> None:
+    """For bisects run before D98: ask GitHub for the commit list once and write it into
+    the summary file, checking it matches what the bisect searched."""
+    import json
+    from pathlib import Path
+
+    from perfhound.bisect import commits_between
+
+    for name in args.summaries:
+        path = Path(name)
+        doc = json.loads(path.read_text())
+        if doc.get("commit_list"):
+            print(f"{path}: already has its {len(doc['commit_list'])} commits")
+            continue
+        commits = commits_between(doc["good"], doc["bad"])
+        if len(commits) != doc["commits"]:
+            raise SystemExit(f"{path}: GitHub lists {len(commits)} commits, the bisect searched {doc['commits']}")
+        missing = [c for c, _ in doc["tested"] if c not in commits]
+        if missing:
+            raise SystemExit(f"{path}: tested commits not in GitHub's list: {missing}")
+        doc["commit_list"] = commits
+        path.write_text(json.dumps(doc, indent=2))
+        print(f"{path}: wrote {len(commits)} commits; every tested commit is in the list")
 
 
 def cmd_report(args: argparse.Namespace) -> None:
@@ -221,6 +249,10 @@ def main(argv: list[str] | None = None) -> None:
     pull_p = sub.add_parser("pull", help="import run files (e.g. downloaded from Modal) into the database")
     pull_p.add_argument("directory", help="folder of run .json files (searched recursively)")
     pull_p.set_defaults(func=cmd_pull)
+
+    fill = sub.add_parser("fill-commits", help="add the searched commit list to old bisect summaries (from GitHub)")
+    fill.add_argument("summaries", nargs="+", help="bisect summary files, e.g. data/modal/bisect-fix-v1-bisect.json")
+    fill.set_defaults(func=cmd_fill_commits)
 
     rep = sub.add_parser("report", help="report on a finished sweep, A/B, bisect or game study, from the stored runs")
     rep.add_argument("experiment", help="e.g. sweep-zoom2-v1, ab-async-0.14-v1, bisect-fix-v1")

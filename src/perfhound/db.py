@@ -187,3 +187,20 @@ def load_game_frames(conn: psycopg.Connection, run_id: int) -> tuple[list[float]
     if row is None:
         raise KeyError(f"run {run_id} has no stored frames")
     return row[0], row[1], row[2]
+
+
+def save_bisect_commits(conn: psycopg.Connection, experiment_id: int, commits: list[str]) -> None:
+    """Store every commit a bisect searched, oldest first (D98). Saving again replaces."""
+    with conn.transaction():
+        conn.execute("DELETE FROM bisect_commits WHERE experiment_id = %s", (experiment_id,))
+        with conn.cursor() as cur:
+            cur.executemany("INSERT INTO bisect_commits (experiment_id, position, commit) VALUES (%s, %s, %s)",
+                            [(experiment_id, i, c) for i, c in enumerate(commits)])
+
+
+def load_bisect_commits(conn: psycopg.Connection, experiment: str) -> list[str]:
+    """The commits a bisect searched, oldest first; empty if they were never stored."""
+    rows = conn.execute(
+        "SELECT b.commit FROM bisect_commits b JOIN experiments e ON e.id = b.experiment_id"
+        " WHERE e.name = %s ORDER BY b.position", (experiment,)).fetchall()
+    return [c for (c,) in rows]

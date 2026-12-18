@@ -550,7 +550,8 @@ def bisect_vllm(experiment: str, commits: list[str], requests: int, soak: bool, 
             _stop_vllm(running.pop())
     summary = {"culprits": result.culprits, "tested": result.tested, "ends": result.ends,
                "metric": metric, "load": load, "commits": len(commits),
-               "good": commits[0], "bad": commits[-1]}
+               "good": commits[0], "bad": commits[-1],
+               "commit_list": commits}  # every commit searched, oldest first (D98)
     with open(f"/results/{experiment}-bisect.json", "w") as f:
         json.dump(summary, f, indent=2)
     results.commit()
@@ -589,15 +590,9 @@ def main(experiment: str, load: str = "1,4", repeats: int = 2, requests: int = 3
 
 def _commits_between(good: str, bad: str) -> list[str]:
     """[good, every commit after it on the way to bad, oldest first], from GitHub (via gh)."""
-    import json
+    from perfhound.bisect import commits_between
 
-    out = subprocess.run(["gh", "api", "--paginate", f"repos/vllm-project/vllm/compare/{good}...{bad}?per_page=100",
-                          "-q", ".commits[].sha"], capture_output=True, text=True, check=True).stdout.split()
-    full_good = json.loads(subprocess.run(["gh", "api", f"repos/vllm-project/vllm/commits/{good}"],
-                                          capture_output=True, text=True, check=True).stdout)["sha"]
-    if not out or not out[-1].startswith(bad):
-        raise ValueError(f"GitHub's list doesn't end at {bad}; is it after {good} on the same line?")
-    return [full_good, *out]
+    return commits_between(good, bad)
 
 
 def _launch(argv: list[str]) -> None:

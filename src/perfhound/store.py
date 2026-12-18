@@ -103,6 +103,31 @@ def _json_default(obj):
     raise TypeError(f"can't store {type(obj).__name__} as JSON")
 
 
+def bisect_summaries(directory: str | Path) -> list[Path]:
+    """A bisect's summary sits next to its run folder (bisect-fix-v1/ and
+    bisect-fix-v1-bisect.json), or inside a folder being pulled."""
+    directory = Path(directory)
+    sibling = directory.with_name(directory.name + "-bisect.json")
+    return sorted({*directory.rglob("*-bisect.json"), *([sibling] if sibling.exists() else [])})
+
+
+def store_commit_lists(directory: str | Path, conn) -> list[str]:
+    """Store the commit list of every bisect summary found that has one (D98).
+    Returns the experiments stored. Summaries without a list: see `perfhound fill-commits`."""
+    stored = []
+    for path in bisect_summaries(directory):
+        doc = json.loads(path.read_text())
+        commits = doc.get("commit_list")
+        if not commits:
+            continue
+        if len(commits) != doc["commits"]:
+            raise ValueError(f"{path}: commit_list has {len(commits)} commits, the bisect searched {doc['commits']}")
+        name = path.name.removesuffix("-bisect.json")
+        db.save_bisect_commits(conn, db.get_or_create_experiment(conn, name, "bisect"), commits)
+        stored.append(name)
+    return stored
+
+
 def pull(directory: str | Path, conn) -> tuple[int, int]:
     """Import every run file in `directory` (searched recursively) into Postgres.
 

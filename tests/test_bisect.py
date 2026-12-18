@@ -13,6 +13,7 @@ from perfhound.bisect import (
     check_ends,
     classify,
     label_until_clear,
+    narrowing,
     wheel_url,
 )
 
@@ -176,3 +177,20 @@ def test_picks_one_linux_x86_package_when_a_commit_lists_two():
 def test_no_package_means_none():
     assert wheel_url("<html><body></body></html>", SHA) is None
     assert wheel_url(PAGE, "0" * 40) is None  # a page for a different commit doesn't count
+
+
+def test_narrowing_replays_the_window_and_ends_on_the_culprit():
+    # 9 commits, culprit at position 6 (D98): the window of suspects halves at each test.
+    commits = [f"c{i}" for i in range(9)]
+    result = bisect(commits, fake_label(commits, "c6"))
+    steps = narrowing(commits, result.tested)
+    assert [(s["position"], s["label"], s["left"], s["right"]) for s in steps] == \
+        [(4, OLD, 4, 8), (6, NEW, 4, 6), (5, OLD, 5, 6)]
+    assert [s["suspects"] for s in steps] == [4, 2, 1]
+    assert commits[steps[-1]["right"]] == result.found == "c6"
+
+
+def test_a_skip_leaves_the_window_alone():
+    commits = [f"c{i}" for i in range(9)]
+    (step,) = narrowing(commits, [("c4", SKIP)])
+    assert (step["left"], step["right"], step["suspects"]) == (0, 8, 8)

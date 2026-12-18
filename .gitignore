@@ -16,3 +16,4 @@ data/
 # dashboard build output and packages
 dashboard/node_modules/
 dashboard/dist/
+dashboard/*.tsbuildinfo

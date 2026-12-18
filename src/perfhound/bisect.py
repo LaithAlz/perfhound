@@ -181,3 +181,43 @@ def wheel_url(index_html: str, commit: str) -> str | None:
         if sha == commit:
             return f"{WHEELS}/{sha}/{name}"
     return None
+
+
+def commits_between(good: str, bad: str) -> list[str]:
+    """[good, every commit after it on the way to bad, oldest first], from GitHub (via gh).
+
+    The list a bisect searches (D98 keeps it, so the dashboard can place each tested
+    commit). Asking GitHub again for the same range gives the same list in the same order.
+    """
+    import json
+    import subprocess
+
+    out = subprocess.run(["gh", "api", "--paginate", f"repos/vllm-project/vllm/compare/{good}...{bad}?per_page=100",
+                          "-q", ".commits[].sha"], capture_output=True, text=True, check=True).stdout.split()
+    full_good = json.loads(subprocess.run(["gh", "api", f"repos/vllm-project/vllm/commits/{good}"],
+                                          capture_output=True, text=True, check=True).stdout)["sha"]
+    if not out or not out[-1].startswith(bad):
+        raise ValueError(f"GitHub's list doesn't end at {bad}; is it after {good} on the same line?")
+    return [full_good, *out]
+
+
+def narrowing(commits: list[str], tested: list[tuple[str, str]]) -> list[dict]:
+    """The window of suspects after each test, replayed from the labels (D98).
+
+    Starts as the whole range: commits[0] is old-style, commits[-1] new-style. An "old"
+    answer moves the left edge up to that commit, a "new" one the right edge down; a skip
+    leaves both. The culprit is the first new-style commit, so after each test it lies in
+    (left, right]: right - left commits are still suspects.
+    """
+    where = {c: i for i, c in enumerate(commits)}
+    left, right = 0, len(commits) - 1
+    out = []
+    for commit, label in tested:
+        i = where[commit]
+        if label == OLD:
+            left = max(left, i)
+        elif label == NEW:
+            right = min(right, i)
+        out.append({"commit": commit, "position": i, "label": label, "left": left, "right": right,
+                    "suspects": right - left})
+    return out

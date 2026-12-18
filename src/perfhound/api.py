@@ -5,7 +5,8 @@
                                  load, plus the series where nothing changed (D97)
   GET  /api/sweeps/{name}        one sweep or A/B: each version's runs per load, neighbour
                                  comparisons, and change points (the vLLM history page)
-  GET  /api/bisects/{name}       one bisect: each commit tested, its label, the culprit
+  GET  /api/bisects/{name}       one bisect: each commit tested, its label and position in the
+                                 range, the window of suspects after each step, the culprit
   GET  /api/games/{name}         one game study: each setup's captures and comparisons
   POST /api/ask                  {"question": ...}: the Haiku agent (costs a fraction of a cent)
 
@@ -25,7 +26,8 @@ from dataclasses import asdict
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from perfhound import analytics
+from perfhound import analytics, db
+from perfhound.bisect import narrowing
 from perfhound.changepoint import find_change_points
 from perfhound.compare import HIGHER_IS_BETTER, Comparison, verdict
 from perfhound.noise import t_multiplier
@@ -112,18 +114,27 @@ def create_app(connect=analytics.reader_connect, ask_fn=None) -> FastAPI:
             rep = bisect_report(runs, metric)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
+        with connect() as conn:
+            commits = db.load_bisect_commits(conn, name)
+        where = {c: i for i, c in enumerate(commits)}
         steps = 0
         tested = []
         for t in rep.tested:
             steps += t.role == "step"
             tested.append({
                 "step": steps if t.role == "step" else None, "commit": t.commit, "role": t.role,
+                "position": where.get(t.commit),
                 "label": t.label, "runs": len(t.values), "mean": _mean(t.values), "values": t.values,
                 "ready_s": t.start.metrics.get("ready_s") if t.start else None,
             })
         return {
             "experiment": name, "metric": rep.metric, "load": rep.load, "gpus": sorted(rep.gpus),
             "tested": tested, "culprit": rep.culprit, "steps": steps, "confirm_load": rep.confirm_load,
+            # The searched range (D98): empty for a bisect whose commit list was never stored.
+            "commits": len(commits), "good": commits[0] if commits else None, "bad": commits[-1] if commits else None,
+            "culprit_position": where.get(rep.culprit),
+            "narrowing": narrowing(commits, [(t.commit, t.label if t.label in ("old", "new") else "skip")
+                                             for t in rep.tested if t.role == "step"]) if commits else [],
             "confirm": [_comparison("before", "culprit", c, m) for m, c in rep.confirm],
         }
 

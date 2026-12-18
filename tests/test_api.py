@@ -83,6 +83,14 @@ def test_bisect_endpoint(client, conn):
     assert [(t["step"], t["commit"], t["label"]) for t in body["tested"] if t["role"] == "step"] == \
         [(1, "ccc", "new"), (2, "bbb", "old")]
     assert body["confirm"][0]["verdict"] == "REAL: worse"
+    assert body["commits"] == 0 and body["narrowing"] == []  # no commit list stored: no positions
+
+    # With the searched list stored (D98), each test gets its position and the window shrinks.
+    db.save_bisect_commits(conn, exp, ["aaa", "bbb", "ccc", "ddd", "eee", "fff"])
+    conn.commit()
+    body = client.get("/api/bisects/bisect-test").json()
+    assert (body["commits"], body["culprit_position"]) == (6, 2)
+    assert [(n["position"], n["suspects"]) for n in body["narrowing"]] == [(2, 2), (1, 1)]
 
 
 def test_ask_goes_through_the_agent(client):
