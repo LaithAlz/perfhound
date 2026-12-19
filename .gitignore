@@ -17,3 +17,6 @@ data/
 dashboard/node_modules/
 dashboard/dist/
 dashboard/*.tsbuildinfo
+
+# personal notes and interview prep, kept off GitHub
+docs/decisions-page/

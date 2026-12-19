@@ -95,7 +95,14 @@ uv run pytest
 
 ## Design decisions
 
-Every choice in the project, with the options considered and why the others lost, is written up in [docs/decisions-page/index.html](docs/decisions-page/index.html) (103 decisions; open the file in a browser).
+The choices that shaped the project, each with the main option it beat:
+
+- **Own load generator** over wrapping NVIDIA AIPerf: every request's raw timings land in my own tables. Checked against AIPerf, the two agree within 0.2% when fed identical prompts.
+- **Open-loop load for latency** over closed loop only: with a fixed number of users, a slow server receives fewer requests and its slowdown partly hides itself (coordinated omission).
+- **Versions take turns on one GPU** over a card per version: two cards sold as the same A10 differed by up to 4.7%, more than many regressions.
+- **Raw data kept in PostgreSQL** over summaries or files: percentiles can't be averaged, several workers write at once, and the Ask page needs read-only SQL.
+- **Bisect against both ends on the same card** over a fixed cut-off: the change being hunted was 0.7 ms per token, and two cards differ by 1.3 ms.
+- **Every AI number checked by code** over trusting the model: an invented number looks exactly like a real one.
 
 ## Built with
 
