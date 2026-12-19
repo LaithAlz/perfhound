@@ -6,7 +6,7 @@ perfhound benchmarks GPU workloads, decides which performance changes are real a
 
 ## What it found
 
-**vLLM 0.14.0 made first-token time 14.2% slower.** With 4 users at once, Llama 3.1 8B on an A10 went from 202 to 230 ms to its first token. The same release made each later token 2.2% faster, so it was a trade-off, not a plain bug. The sweep ran each version in turn on one GPU, so drift in the card cancels out.
+**vLLM 0.14.0 made first-token time slower, and it stayed slower.** With 4 users at once, Llama 3.1 8B on an A10 took 202 ms to its first token on 0.13.0, 224 ms on 0.14.0 (+11.3%), and 230 ms on average across 0.14.0 to 0.20.0 (+14.2%). The same release made each later token 2.2% faster, so it was a trade-off, not a plain bug. The sweep ran each version in turn on one GPU, so drift in the card cancels out.
 
 **Commit c4fd979 made first-token time 13.2% faster.** vLLM 0.24.0 cut first-token time by 13.6%, and 559 commits separate it from 0.23.0. The bisect tested 9 of them, halving the suspects each time (559, 279, 140 ... 2, 1), and named c4fd979. Fresh runs of c4fd979 against the commit just before it confirmed the 13.2%. Before trusting the bisect on that unknown case, I ran it on a change whose answer I already knew. It searched 667 commits and landed on the right one, c2ff33c, at position 295.
 
@@ -91,7 +91,7 @@ createdb perfhound_test
 uv run pytest
 ```
 
-204 tests, plus the 15-question Ask exam, which runs only when asked. Many of them plant a known answer and check that it comes back out: a slowdown the A/B test must catch, stutters at exact frames, a loading screen of known length, a culprit at a known position. The statistical traps found along the way, such as peeking at results after every round or prompts that share a cached prefix, each have a test that fails if they return.
+208 tests, plus the 15-question Ask exam, which runs only when asked. Many of them plant a known answer and check that it comes back out: a slowdown the A/B test must catch, stutters at exact frames, a loading screen of known length, a culprit at a known position. The statistical traps found along the way, such as peeking at results after every round or prompts that share a cached prefix, each have a test that fails if they return.
 
 ## Design decisions
 
@@ -99,9 +99,9 @@ The choices that shaped the project, each with the main option it beat:
 
 - **Own load generator** over wrapping NVIDIA AIPerf: every request's raw timings land in my own tables. Checked against AIPerf, the two agree within 0.2% when fed identical prompts.
 - **Open-loop load for latency** over closed loop only: with a fixed number of users, a slow server receives fewer requests and its slowdown partly hides itself (coordinated omission).
-- **Versions take turns on one GPU** over a card per version: two cards sold as the same A10 differed by up to 4.7%, more than many regressions.
+- **Versions take turns on one GPU** over a card per version: a GPU rented as an "A10" turned out to be one of two chips (an A10 or an A10G) that differ by 4.7% per token, more than many regressions.
 - **Raw data kept in PostgreSQL** over summaries or files: percentiles can't be averaged, several workers write at once, and the Ask page needs read-only SQL.
-- **Bisect against both ends on the same card** over a fixed cut-off: the change being hunted was 0.7 ms per token, and two cards differ by 1.3 ms.
+- **Bisect against both ends on the same card** over a fixed cut-off: the change being hunted was 0.7 ms per token, and the two chips behind the "A10" label differ by 1.3 ms.
 - **Every AI number checked by code** over trusting the model: an invented number looks exactly like a real one.
 
 ## Built with
